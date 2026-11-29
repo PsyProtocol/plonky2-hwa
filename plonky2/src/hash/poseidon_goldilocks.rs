@@ -347,7 +347,8 @@ impl Poseidon for GoldilocksField {
 pub(crate) mod poseidon12_mds_lanes {
     use core::ops::{Add, Sub};
     use core::simd::cmp::SimdPartialOrd;
-    use core::simd::Simd;
+    // Import Select when available. Older nightlies provide Mask::select directly.
+    use core::simd::*;
 
     use plonky2_field::packed::PackedField;
 
