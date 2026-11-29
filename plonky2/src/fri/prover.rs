@@ -160,6 +160,23 @@ pub(crate) fn fri_proof_of_work<
 ) -> F {
     let min_leading_zeros = config.proof_of_work_bits + (64 - F::order().bits()) as u32;
 
+    use crate::plonk::config::Hasher;
+    if C::Hasher::USE_BN254_TRANSCRIPT {
+        let response = challenger.bn_pow_response();
+        let nonce = (0..=F::NEG_ONE.to_canonical_u64())
+            .into_par_iter()
+            .find_any(|&n| {
+                response(F::from_canonical_u64(n))
+                    .to_canonical_u64()
+                    .leading_zeros()
+                    >= min_leading_zeros
+            })
+            .expect("no valid proof-of-work nonce");
+        let witness = F::from_canonical_u64(nonce);
+        challenger.observe_element(witness);
+        challenger.get_challenge();
+        return witness;
+    }
     // The easiest implementation would be repeatedly clone our Challenger. With each clone, we'd
     // observe an incrementing PoW witness, then get the PoW response. If it contained sufficient
     // leading zeros, we'd end the search, and store this clone as our new challenger.

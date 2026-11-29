@@ -14,6 +14,8 @@ use crate::plonk::config::{AlgebraicHasher, GenericHashOut, Hasher};
 /// Observes prover messages, and generates challenges by hashing the transcript, a la Fiat-Shamir.
 #[derive(Clone, Debug)]
 pub struct Challenger<F: RichField, H: Hasher<F>> {
+    bn_state: [[u8; 32]; 4],
+    bn_tokens: Vec<[u8; 32]>,
     pub(crate) sponge_state: H::Permutation,
     pub(crate) input_buffer: Vec<F>,
     output_buffer: Vec<F>,
@@ -30,6 +32,8 @@ pub struct Challenger<F: RichField, H: Hasher<F>> {
 impl<F: RichField, H: Hasher<F>> Challenger<F, H> {
     pub fn new() -> Challenger<F, H> {
         Challenger {
+            bn_state: [[0; 32]; 4],
+            bn_tokens: Vec::new(),
             sponge_state: H::Permutation::new(core::iter::repeat(F::ZERO)),
             input_buffer: Vec::with_capacity(H::Permutation::RATE),
             output_buffer: Vec::with_capacity(H::Permutation::RATE),
@@ -41,9 +45,73 @@ impl<F: RichField, H: Hasher<F>> Challenger<F, H> {
         self.output_buffer.clear();
 
         self.input_buffer.push(element);
+        if H::USE_BN254_TRANSCRIPT {
+            if self.input_buffer.len() == 3 {
+                self.bn_flush_words();
+            }
+            return;
+        }
 
         if self.input_buffer.len() == H::Permutation::RATE {
             self.duplexing();
+        }
+    }
+
+    fn bn_token(&mut self, t: [u8; 32]) {
+        // A full block leaves no pending tokens for get_challenge to detect.
+        self.output_buffer.clear();
+        self.bn_tokens.push(t);
+        if self.bn_tokens.len() == 3 {
+            H::bn254_transcript_round(&mut self.bn_state, &self.bn_tokens, 1);
+            self.bn_tokens.clear();
+        }
+    }
+    fn bn_flush_words(&mut self) {
+        if self.input_buffer.is_empty() {
+            return;
+        }
+        let packet = Self::bn_pack_words(&self.input_buffer);
+        self.input_buffer.clear();
+        self.bn_token(packet);
+    }
+
+    fn bn_pack_words(words: &[F]) -> [u8; 32] {
+        // A high length bit distinguishes packets of one, two, or three words.
+        let mut packet = [0; 32];
+        packet[8 * words.len()] = 1;
+        for (i, word) in words.iter().enumerate() {
+            packet[8 * i..8 * i + 8].copy_from_slice(&word.to_canonical_u64().to_le_bytes());
+        }
+        packet
+    }
+
+    /// Prepare observe_element(nonce) followed by get_challenge() for BN254 grinding.
+    /// Observing the nonce discards any previously squeezed outputs.
+    pub(crate) fn bn_pow_response(&self) -> impl Fn(F) -> F {
+        let mut words = [F::ZERO; 3];
+        let nonce_index = self.input_buffer.len();
+        words[..nonce_index].copy_from_slice(&self.input_buffer);
+
+        let token_index = self.bn_tokens.len();
+        let mut prefix = [[0; 32]; 3];
+        prefix[..token_index].copy_from_slice(&self.bn_tokens);
+        prefix[token_index] = Self::bn_pack_words(&words[..=nonce_index]);
+        let initial_state = self.bn_state;
+
+        move |nonce| {
+            let mut state = initial_state;
+            let mut block = prefix;
+            let offset = 8 * nonce_index;
+            block[token_index][offset..offset + 8]
+                .copy_from_slice(&nonce.to_canonical_u64().to_le_bytes());
+            let count = token_index + 1;
+            let pending = if count == block.len() {
+                H::bn254_transcript_round(&mut state, &block, 1);
+                &block[..0]
+            } else {
+                &block[..count]
+            };
+            H::bn254_transcript_round(&mut state, pending, 2 + pending.len() as u64)[2]
         }
     }
 
@@ -70,6 +138,20 @@ impl<F: RichField, H: Hasher<F>> Challenger<F, H> {
     }
 
     pub fn observe_hash<OH: Hasher<F>>(&mut self, hash: OH::Hash) {
+        // The outer Merkle hasher contributes a tagged BN254 scalar. Hashes from
+        // the inner hasher (including the public-input hash) contribute field words.
+        if H::USE_BN254_TRANSCRIPT && core::any::TypeId::of::<OH>() == core::any::TypeId::of::<H>()
+        {
+            assert_eq!(OH::HASH_SIZE, 32, "BN254 transcript requires 32-byte digests");
+            let digest = hash.to_bytes().try_into()
+                .expect("BN254 digest serialization must contain 32 bytes");
+            self.bn_flush_words();
+            let mut tag = [0; 32];
+            tag[25] = 1;
+            self.bn_token(tag);
+            self.bn_token(digest);
+            return;
+        }
         self.observe_elements(&hash.to_vec())
     }
 
@@ -82,6 +164,19 @@ impl<F: RichField, H: Hasher<F>> Challenger<F, H> {
     pub fn get_challenge(&mut self) -> F {
         // If we have buffered inputs, we must perform a duplexing so that the challenge will
         // reflect them. Or if we've run out of outputs, we must perform a duplexing to get more.
+        if H::USE_BN254_TRANSCRIPT {
+            if !self.input_buffer.is_empty() || !self.bn_tokens.is_empty() {
+                self.output_buffer.clear();
+            }
+            if self.output_buffer.is_empty() {
+                self.bn_flush_words();
+                let tag = 2 + self.bn_tokens.len() as u64;
+                let v = H::bn254_transcript_round(&mut self.bn_state, &self.bn_tokens, tag);
+                self.bn_tokens.clear();
+                self.output_buffer.extend(v);
+            }
+            return self.output_buffer.pop().unwrap();
+        }
         if !self.input_buffer.is_empty() || self.output_buffer.is_empty() {
             self.duplexing();
         }
@@ -144,6 +239,10 @@ impl<F: RichField, H: Hasher<F>> Challenger<F, H> {
     }
 
     pub fn compact(&mut self) -> H::Permutation {
+        assert!(
+            !H::USE_BN254_TRANSCRIPT,
+            "BN254 transcript state cannot be exported as a Goldilocks permutation"
+        );
         if !self.input_buffer.is_empty() {
             self.duplexing();
         }
@@ -315,6 +414,87 @@ mod tests {
     use crate::plonk::circuit_builder::CircuitBuilder;
     use crate::plonk::circuit_data::CircuitConfig;
     use crate::plonk::config::{GenericConfig, PoseidonGoldilocksConfig};
+
+    // A deterministic test round makes each squeeze distinguishable without a
+    // dependency on the outer wrapper's BN254 implementation.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct TestTranscript<const BYTES: usize>;
+
+    type Fp = crate::field::goldilocks_field::GoldilocksField;
+    use crate::field::types::{Field, PrimeField64};
+    use crate::hash::poseidon::PoseidonHash;
+    use crate::plonk::config::Hasher;
+
+    impl<const BYTES: usize> Hasher<Fp> for TestTranscript<BYTES> {
+        const USE_BN254_TRANSCRIPT: bool = true;
+        const HASH_SIZE: usize = BYTES;
+        type Hash = <PoseidonHash as Hasher<Fp>>::Hash;
+        type Permutation = <PoseidonHash as Hasher<Fp>>::Permutation;
+
+        fn bn254_transcript_round(state: &mut [[u8; 32]; 4], inputs: &[[u8; 32]], tag: u64) -> [Fp; 3] {
+            let mut value = Fp::from_canonical_u64(u64::from_le_bytes(state[0][..8].try_into().unwrap()));
+            value = value * Fp::TWO + Fp::from_canonical_u64(tag);
+            for &byte in inputs.iter().flatten() {
+                value = value * Fp::TWO + Fp::from_canonical_u8(byte);
+            }
+            state[0][..8].copy_from_slice(&value.to_canonical_u64().to_le_bytes());
+            [value, value + Fp::ONE, value + Fp::TWO]
+        }
+
+        fn hash_no_pad(input: &[Fp]) -> Self::Hash {
+            PoseidonHash::hash_no_pad(input)
+        }
+
+        fn two_to_one(left: Self::Hash, right: Self::Hash) -> Self::Hash {
+            PoseidonHash::two_to_one(left, right)
+        }
+    }
+
+    #[test]
+    fn bn254_pending_inputs_invalidate_cached_challenges() {
+        let mut challenger = Challenger::<Fp, TestTranscript<32>>::new();
+        let mut reference = challenger.clone();
+        challenger.get_challenge();
+        reference.get_challenge();
+        // Simulate an absorption path that leaves cached challenges behind.
+        challenger.input_buffer.push(Fp::ONE);
+        reference.observe_element(Fp::ONE);
+        assert_eq!(challenger.get_challenge(), reference.get_challenge());
+        challenger.bn_tokens.push([0; 32]);
+        reference.bn_token([0; 32]);
+        assert_eq!(challenger.get_challenge(), reference.get_challenge());
+        for _ in 0..3 {
+            challenger.bn_token([0; 32]);
+        }
+        assert!(challenger.bn_tokens.is_empty());
+        assert!(challenger.output_buffer.is_empty());
+    }
+
+    #[test]
+    fn bn254_pow_matches_observe_and_squeeze() {
+        type H = TestTranscript<32>;
+        for count in 0..9 {
+            let mut challenger = Challenger::<Fp, H>::new();
+            challenger.get_challenge();
+            for i in 0..count {
+                challenger.observe_element(Fp::from_canonical_u64(i + 1));
+            }
+            let response = challenger.bn_pow_response();
+            for nonce in [Fp::ZERO, Fp::ONE, Fp::NEG_ONE] {
+                let mut reference = challenger.clone();
+                reference.observe_element(nonce);
+                assert_eq!(response(nonce), reference.get_challenge());
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "BN254 transcript requires 32-byte digests")]
+    fn bn254_rejects_incompatible_digest_size() {
+        type H = TestTranscript<16>;
+        let mut challenger = Challenger::<Fp, H>::new();
+        challenger.observe_hash::<H>(H::hash_no_pad(&[Fp::ONE]));
+    }
 
     #[test]
     fn no_duplicate_challenges() {

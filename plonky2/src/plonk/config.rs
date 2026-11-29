@@ -46,6 +46,15 @@ pub trait GenericHashOut<F: RichField>:
 pub trait Hasher<F: RichField>:
     'static + Sized + Copy + Debug + Eq + PartialEq + Send + Sync
 {
+    /// Select the BN254 Poseidon v1 transcript for non-recursive outer proofs.
+    const USE_BN254_TRANSCRIPT: bool = false;
+    fn bn254_transcript_round(
+        _state: &mut [[u8; 32]; 4],
+        _inputs: &[[u8; 32]],
+        _tag: u64,
+    ) -> [F; 3] {
+        unreachable!()
+    }
     /// Size of `Hash` in bytes.
     const HASH_SIZE: usize;
 
