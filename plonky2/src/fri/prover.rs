@@ -161,8 +161,8 @@ pub(crate) fn fri_proof_of_work<
     let min_leading_zeros = config.proof_of_work_bits + (64 - F::order().bits()) as u32;
 
     use crate::plonk::config::Hasher;
-    if C::Hasher::USE_BN254_TRANSCRIPT {
-        let response = challenger.bn_pow_response();
+    if C::Hasher::USE_SCALAR_TRANSCRIPT {
+        let response = challenger.scalar_pow_response();
         let nonce = (0..=F::NEG_ONE.to_canonical_u64())
             .into_par_iter()
             .find_any(|&n| {
