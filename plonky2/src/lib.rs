@@ -16,6 +16,11 @@ pub mod batch_fri;
 pub mod fri;
 pub mod gadgets;
 pub mod gates;
+#[cfg(feature = "cuda")]
+pub mod gpu;
+#[cfg(any(feature = "cuda", test))]
+#[path = "gpu/probe.rs"]
+mod gpu_probe;
 pub mod hash;
 pub mod iop;
 pub mod plonk;

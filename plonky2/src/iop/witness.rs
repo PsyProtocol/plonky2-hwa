@@ -5,6 +5,7 @@ use core::iter::zip;
 use anyhow::{anyhow, Result};
 use hashbrown::HashMap;
 use itertools::{zip_eq, Itertools};
+use plonky2_maybe_rayon::*;
 
 use crate::field::extension::{Extendable, FieldExtension};
 use crate::field::types::Field;
@@ -374,14 +375,62 @@ impl<'a, F: Field> PartitionWitness<'a, F> {
     }
 
     pub fn full_witness(self) -> MatrixWitness<F> {
-        let mut wire_values = vec![vec![F::ZERO; self.degree]; self.num_wires];
-        for i in 0..self.degree {
-            for j in 0..self.num_wires {
-                let t = Target::Wire(Wire { row: i, column: j });
-                if let Some(x) = self.try_get_target(t) {
-                    wire_values[j][i] = x;
+        let num_wires = self.num_wires;
+        let degree = self.degree;
+        let rep_map = self.representative_map;
+        let values = &self.values;
+
+        // Small circuits or serial builds: direct column gather.
+        if degree < 1024 || num_wires == 0 {
+            let wire_values = (0..num_wires)
+                .into_par_iter()
+                .map(|j| {
+                    (0..degree)
+                        .map(|i| values[rep_map[i * num_wires + j]].unwrap_or(F::ZERO))
+                        .collect()
+                })
+                .collect();
+            return MatrixWitness { wire_values };
+        }
+
+        // Row-tiled parallel gather + L1-cache transpose: reads `rep_map` sequentially (eliminating
+        // stride-`num_wires` cache misses) and writes contiguous 32-element slices per column.
+        #[derive(Copy, Clone)]
+        struct ColPtr<T>(*mut T);
+        // SAFETY: each parallel task writes strictly disjoint row ranges `row_start..row_end`.
+        unsafe impl<T: Send> Send for ColPtr<T> {}
+        unsafe impl<T: Sync> Sync for ColPtr<T> {}
+
+        let mut wire_values: Vec<Vec<F>> = (0..num_wires).map(|_| Vec::with_capacity(degree)).collect();
+        let col_ptrs: Vec<ColPtr<F>> = wire_values.iter_mut().map(|v| ColPtr(v.as_mut_ptr())).collect();
+
+        const TILE_ROWS: usize = 32;
+        const CHUNK_ROWS: usize = 512;
+        let num_chunks = degree.div_ceil(CHUNK_ROWS);
+        (0..num_chunks).into_par_iter().for_each(|chunk| {
+            let chunk_start = chunk * CHUNK_ROWS;
+            let chunk_end = (chunk_start + CHUNK_ROWS).min(degree);
+            let mut tile = vec![F::ZERO; TILE_ROWS * num_wires];
+            let mut row_base = chunk_start;
+            while row_base < chunk_end {
+                let rows = (chunk_end - row_base).min(TILE_ROWS);
+                let rep_slice = &rep_map[row_base * num_wires..(row_base + rows) * num_wires];
+                for (dst, &rep_idx) in tile[..rows * num_wires].iter_mut().zip(rep_slice) {
+                    *dst = values[rep_idx].unwrap_or(F::ZERO);
                 }
+                for col in 0..num_wires {
+                    // SAFETY: `row_base..row_base + rows` is owned exclusively by this chunk task.
+                    let dst = unsafe { col_ptrs[col].0.add(row_base) };
+                    for r in 0..rows {
+                        unsafe { dst.add(r).write(tile[r * num_wires + col]) };
+                    }
+                }
+                row_base += rows;
             }
+        });
+        for v in &mut wire_values {
+            // SAFETY: every index `0..degree` was initialized exactly once above.
+            unsafe { v.set_len(degree) };
         }
 
         MatrixWitness { wire_values }

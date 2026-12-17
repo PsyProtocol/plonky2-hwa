@@ -187,12 +187,21 @@ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
     }
 
     pub fn prove(&self, inputs: PartialWitness<F>) -> Result<ProofWithPublicInputs<F, C, D>> {
-        prove::<F, C, D>(
+        let proof = prove::<F, C, D>(
             &self.prover_only,
             &self.common,
             inputs,
             &mut TimingTree::default(),
-        )
+        )?;
+        if crate::util::stage_log::verify_after_prove() {
+            let (ok, seconds) = crate::util::stage_log::timed(|| self.verify(proof.clone()));
+            crate::util::stage_log::verify_event(
+                crate::plonk::config::GenericHashOut::to_vec(&self.prover_only.circuit_digest)[0].to_canonical_u64(),
+                ok.as_ref().err().map(|e| e.to_string()),
+                seconds,
+            );
+        }
+        Ok(proof)
     }
 
     pub fn verify(&self, proof_with_pis: ProofWithPublicInputs<F, C, D>) -> Result<()> {
@@ -334,6 +343,77 @@ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
     }
 }
 
+/// Immutable disjoint-set parent map for a circuit's targets. Replacing the map via [`Self::set`]
+/// mints a fresh GPU cache token so cached device mappings can never alias stale contents.
+#[derive(Debug)]
+pub struct RepresentativeMap {
+    data: Vec<usize>,
+    #[cfg(feature = "cuda")]
+    token: crate::gpu::RepMapToken,
+}
+
+impl RepresentativeMap {
+    pub fn new(data: Vec<usize>) -> Self {
+        Self {
+            data,
+            #[cfg(feature = "cuda")]
+            token: crate::gpu::RepMapToken::new(),
+        }
+    }
+
+    /// Replaces the mapping and rotates its GPU cache identity.
+    pub fn set(&mut self, data: Vec<usize>) {
+        self.data = data;
+        #[cfg(feature = "cuda")]
+        {
+            self.token = crate::gpu::RepMapToken::new();
+        }
+    }
+
+    pub fn as_slice(&self) -> &[usize] {
+        &self.data
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn token_id(&self) -> u64 {
+        self.token.id()
+    }
+}
+
+impl core::ops::Deref for RepresentativeMap {
+    type Target = [usize];
+
+    fn deref(&self) -> &Self::Target {
+        &self.data
+    }
+}
+
+impl AsRef<[usize]> for RepresentativeMap {
+    fn as_ref(&self) -> &[usize] {
+        &self.data
+    }
+}
+
+impl From<Vec<usize>> for RepresentativeMap {
+    fn from(data: Vec<usize>) -> Self {
+        Self::new(data)
+    }
+}
+
+impl PartialEq for RepresentativeMap {
+    fn eq(&self, other: &Self) -> bool {
+        self.data == other.data
+    }
+}
+
+impl Eq for RepresentativeMap {}
+
+impl PartialEq<Vec<usize>> for RepresentativeMap {
+    fn eq(&self, other: &Vec<usize>) -> bool {
+        self.data == *other
+    }
+}
+
 /// Circuit data required by the prover, but not the verifier.
 #[derive(Eq, PartialEq, Debug)]
 pub struct ProverOnlyCircuitData<
@@ -355,7 +435,7 @@ pub struct ProverOnlyCircuitData<
     pub public_inputs: Vec<Target>,
     /// A map from each `Target`'s index to the index of its representative in the disjoint-set
     /// forest.
-    pub representative_map: Vec<usize>,
+    pub representative_map: RepresentativeMap,
     /// Pre-computed roots for faster FFT.
     pub fft_root_table: Option<FftRootTable<F>>,
     /// A digest of the "circuit" (i.e. the instance, minus public inputs), which can be used to

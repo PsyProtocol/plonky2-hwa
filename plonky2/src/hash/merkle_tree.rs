@@ -7,6 +7,7 @@ use plonky2_maybe_rayon::*;
 use serde::{Deserialize, Serialize};
 
 use crate::hash::hash_types::RichField;
+use crate::hash::leaf_matrix::LeafMatrix;
 use crate::hash::merkle_proofs::MerkleProof;
 use crate::plonk::config::{GenericHashOut, Hasher};
 use crate::util::log2_strict;
@@ -45,12 +46,84 @@ impl<F: RichField, H: Hasher<F>> MerkleCap<F, H> {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[cfg_attr(feature = "serialize_speedy", derive(speedy::Readable, speedy::Writable))]
+/// Digests kept on the GPU for the duration of a proof: `prove(leaf_index)` fetches only the
+/// `num_layers` sibling hashes along the queried path instead of downloading the full tree.
+#[cfg(feature = "cuda")]
+pub(crate) struct DeviceDigests<H> {
+    pub(crate) fetch_proof:
+        std::sync::Arc<dyn Fn(usize) -> Result<Vec<H>, String> + Send + Sync>,
+    pub(crate) fetch_proofs_batch:
+        std::sync::Arc<dyn Fn(&[usize]) -> Result<Vec<Vec<H>>, String> + Send + Sync>,
+    pub(crate) fetch_all: std::sync::Arc<dyn Fn() -> Vec<H> + Send + Sync>,
+    pub(crate) cache: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<usize, Vec<H>>>>,
+}
+
+#[cfg(feature = "cuda")]
+impl<H> Clone for DeviceDigests<H> {
+    fn clone(&self) -> Self {
+        Self {
+            fetch_proof: self.fetch_proof.clone(),
+            fetch_proofs_batch: self.fetch_proofs_batch.clone(),
+            fetch_all: self.fetch_all.clone(),
+            cache: self.cache.clone(),
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl<H: Clone> DeviceDigests<H> {
+    pub(crate) fn prefetch(&self, indices: &[usize]) {
+        let missing: Vec<usize> = {
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            let mut seen = std::collections::HashSet::with_capacity(indices.len());
+            indices
+                .iter()
+                .copied()
+                .filter(|&i| !cache.contains_key(&i) && seen.insert(i))
+                .collect()
+        };
+        if missing.is_empty() {
+            return;
+        }
+        let proofs = match (self.fetch_proofs_batch)(&missing) {
+            Ok(p) => p,
+            Err(e) => {
+                log::warn!("plonky2 GPU device digests batch prefetch failed, falling back to per-query fetch: {e}");
+                return;
+            }
+        };
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        for (idx, p) in missing.into_iter().zip(proofs) {
+            cache.entry(idx).or_insert(p);
+        }
+    }
+
+    pub(crate) fn try_prove(&self, leaf_index: usize) -> anyhow::Result<Vec<H>> {
+        if let Some(p) = self.cache.lock().unwrap_or_else(|e| e.into_inner()).get(&leaf_index) {
+            return Ok(p.clone());
+        }
+        (self.fetch_proof)(leaf_index)
+            .map_err(|e| anyhow::anyhow!("device digests prove(leaf_index={leaf_index}) failed: {e}"))
+    }
+
+    pub(crate) fn prove(&self, leaf_index: usize) -> Vec<H> {
+        self.try_prove(leaf_index)
+            .expect("device digests proof fetch failed")
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl<H> core::fmt::Debug for DeviceDigests<H> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("DeviceDigests(..)")
+    }
+}
+
+#[derive(Clone, Debug)]
 #[repr(C)]
 pub struct MerkleTree<F: RichField, H: Hasher<F>> {
-    /// The data in the leaves of the Merkle tree.
-    pub leaves: Vec<Vec<F>>,
+    /// The data in the leaves of the Merkle tree (row `i` is `leaves[i]`).
+    pub leaves: LeafMatrix<F>,
 
     /// The digests in the tree. Consists of `cap.len()` sub-trees, each corresponding to one
     /// element in `cap`. Each subtree is contiguous and located at
@@ -64,14 +137,87 @@ pub struct MerkleTree<F: RichField, H: Hasher<F>> {
 
     /// The Merkle cap.
     pub cap: MerkleCap<F, H>,
+
+    /// Optional GPU-resident digest backing during a proof (`digests` stays empty on host).
+    #[cfg(feature = "cuda")]
+    pub(crate) device_digests: Option<DeviceDigests<H::Hash>>,
 }
+
+#[cfg(feature = "serialize_speedy")]
+impl<'a, C: speedy::Context, F: RichField, H: Hasher<F>> speedy::Readable<'a, C>
+    for MerkleTree<F, H>
+where
+    LeafMatrix<F>: speedy::Readable<'a, C>,
+    Vec<H::Hash>: speedy::Readable<'a, C>,
+    MerkleCap<F, H>: speedy::Readable<'a, C>,
+{
+    fn read_from<R: speedy::Reader<'a, C>>(reader: &mut R) -> Result<Self, C::Error> {
+        let leaves = reader.read_value()?;
+        let digests = reader.read_value()?;
+        let cap = reader.read_value()?;
+        Ok(Self {
+            leaves,
+            digests,
+            cap,
+            #[cfg(feature = "cuda")]
+            device_digests: None,
+        })
+    }
+}
+
+#[cfg(feature = "serialize_speedy")]
+impl<C: speedy::Context, F: RichField, H: Hasher<F>> speedy::Writable<C> for MerkleTree<F, H>
+where
+    LeafMatrix<F>: speedy::Writable<C>,
+    Vec<H::Hash>: speedy::Writable<C>,
+    MerkleCap<F, H>: speedy::Writable<C>,
+{
+    fn write_to<T: ?Sized + speedy::Writer<C>>(&self, writer: &mut T) -> Result<(), C::Error> {
+        self.leaves.write_to(writer)?;
+        #[cfg(feature = "cuda")]
+        if self.digests.is_empty() {
+            if let Some(dev) = &self.device_digests {
+                let materialized = (dev.fetch_all)();
+                materialized.write_to(writer)?;
+                return self.cap.write_to(writer);
+            }
+        }
+        self.digests.write_to(writer)?;
+        self.cap.write_to(writer)
+    }
+}
+
+impl<F: RichField, H: Hasher<F>> PartialEq for MerkleTree<F, H> {
+    fn eq(&self, other: &Self) -> bool {
+        if self.cap != other.cap || self.leaves != other.leaves {
+            return false;
+        }
+        #[cfg(feature = "cuda")]
+        {
+            match (&self.device_digests, &other.device_digests) {
+                (None, None) => self.digests == other.digests,
+                (Some(a), None) => (a.fetch_all)() == other.digests,
+                (None, Some(b)) => self.digests == (b.fetch_all)(),
+                (Some(a), Some(b)) => (a.fetch_all)() == (b.fetch_all)(),
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            self.digests == other.digests
+        }
+    }
+}
+
+impl<F: RichField, H: Hasher<F>> Eq for MerkleTree<F, H> {}
 
 impl<F: RichField, H: Hasher<F>> Default for MerkleTree<F, H> {
     fn default() -> Self {
         Self {
-            leaves: Vec::new(),
+            leaves: LeafMatrix::default(),
             digests: Vec::new(),
             cap: MerkleCap::default(),
+            #[cfg(feature = "cuda")]
+            device_digests: None,
         }
     }
 }
@@ -280,9 +426,11 @@ impl<F: RichField, H: Hasher<F>> MerkleTree<F, H> {
         }
 
         Self {
-            leaves,
+            leaves: LeafMatrix::from(leaves),
             digests,
             cap: MerkleCap(cap),
+            #[cfg(feature = "cuda")]
+            device_digests: None,
         }
     }
 
@@ -290,13 +438,41 @@ impl<F: RichField, H: Hasher<F>> MerkleTree<F, H> {
         &self.leaves[i]
     }
 
-    /// Create a Merkle proof from a leaf index.
-    pub fn prove(&self, leaf_index: usize) -> MerkleProof<F, H> {
+    pub(crate) fn try_get(&self, i: usize) -> anyhow::Result<&[F]> {
+        self.leaves.try_get(i)
+    }
+
+    /// Prefetches GPU-resident leaves and Merkle proofs for `indices` in batched transfers.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn prefetch_queries(&self, indices: &[usize]) {
+        if !crate::gpu::gpu_available() {
+            return;
+        }
+        self.leaves.prefetch_rows(indices);
+        if let Some(d) = &self.device_digests {
+            d.prefetch(indices);
+        }
+    }
+
+    /// Fallible Merkle proof generation propagating GPU digest transfer errors.
+    pub(crate) fn try_prove(&self, leaf_index: usize) -> anyhow::Result<MerkleProof<F, H>> {
+        #[cfg(feature = "cuda")]
+        if let Some(d) = &self.device_digests {
+            return Ok(MerkleProof {
+                siblings: d.try_prove(leaf_index)?,
+            });
+        }
         let cap_height = log2_strict(self.cap.len());
         let siblings =
             merkle_tree_prove::<F, H>(leaf_index, self.leaves.len(), cap_height, &self.digests);
 
-        MerkleProof { siblings }
+        Ok(MerkleProof { siblings })
+    }
+
+    /// Create a Merkle proof from a leaf index.
+    pub fn prove(&self, leaf_index: usize) -> MerkleProof<F, H> {
+        self.try_prove(leaf_index)
+            .expect("merkle proof generation failed")
     }
 }
 

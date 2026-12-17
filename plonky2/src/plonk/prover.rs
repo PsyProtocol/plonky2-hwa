@@ -11,6 +11,8 @@ use plonky2_maybe_rayon::*;
 
 use super::circuit_builder::{LookupChallenges, LookupWire};
 use crate::field::extension::Extendable;
+use crate::field::packable::Packable;
+use crate::field::packed::PackedField;
 use crate::field::polynomial::PolynomialValues;
 use crate::field::types::Field;
 use crate::field::zero_poly_coset::ZeroPolyOnCoset;
@@ -28,10 +30,13 @@ use crate::plonk::circuit_data::{CommonCircuitData, ProverOnlyCircuitData};
 use crate::plonk::config::{GenericConfig, Hasher, ProverCompute};
 use crate::plonk::plonk_common::PlonkOracle;
 use crate::plonk::proof::{OpeningSet, Proof, ProofWithPublicInputs};
-use crate::plonk::vanishing_poly::{eval_vanishing_poly_base_batch, get_lut_poly};
+use crate::plonk::vanishing_poly::{
+    eval_vanishing_poly_base_batch, eval_vanishing_poly_base_batch_packed, get_lut_poly,
+    VanishingColumnsBatch,
+};
 use crate::plonk::vars::EvaluationVarsBaseBatch;
 use crate::timed;
-use crate::util::partial_products::{partial_products_and_z_gx, quotient_chunk_products};
+use crate::util::partial_products::partial_products_and_z_gx;
 use crate::util::timing::TimingTree;
 use crate::util::{log2_ceil, transpose};
 
@@ -120,11 +125,15 @@ where
     C::Hasher: Hasher<F>,
     C::InnerHasher: Hasher<F>,
 {
+    // Large circuits wait for a slot before generating their witness (PLONKY2_LARGE_PROOF_SLOTS).
+    let _large_slot = crate::util::proof_gate::acquire(common_data.degree_bits());
+    let generators_start = crate::util::stage_log::generators_start();
     let partition_witness = timed!(
         timing,
         &format!("run {} generators", prover_data.generators.len()),
-        generate_partial_witness(inputs, prover_data, common_data)?
+        crate::util::stage_log::range("prove:generators", || generate_partial_witness(inputs, prover_data, common_data))?
     );
+    crate::util::stage_log::generators_end(generators_start);
 
     prove_with_partition_witness(prover_data, common_data, partition_witness, timing)
 }
@@ -143,46 +152,147 @@ where
     C::Hasher: Hasher<F>,
     C::InnerHasher: Hasher<F>,
 {
+    // Held already when called from `prove`; otherwise wait here (PLONKY2_LARGE_PROOF_SLOTS).
+    let _large_slot = crate::util::proof_gate::acquire(common_data.degree_bits());
     let has_lookup = !common_data.luts.is_empty();
     let config = &common_data.config;
     let num_challenges = config.num_challenges;
     let quotient_degree = common_data.quotient_degree();
     let degree = common_data.degree();
 
+    #[cfg(feature = "cuda")]
+    let can_prove_on_gpu = crate::gpu::gpu_available();
+    #[cfg(feature = "cuda")]
+    let _proof_scope = can_prove_on_gpu.then(|| {
+        let scope = crate::gpu::proof_scope();
+        crate::gpu::quotient::begin_proof::<F, C, D>(common_data, prover_data);
+        scope
+    });
+    let mut stage_log = crate::util::stage_log::StageLog::start(
+        common_data,
+        crate::plonk::config::GenericHashOut::to_vec(&prover_data.circuit_digest)[0]
+            .to_canonical_u64(),
+    );
+    crate::util::stage_log::detail("large_proof_wait", crate::util::proof_gate::take_wait());
     set_lookup_wires(prover_data, common_data, &mut partition_witness)?;
 
     let public_inputs = partition_witness.get_targets(&prover_data.public_inputs);
     let public_inputs_hash = C::InnerHasher::hash_no_pad(&public_inputs);
 
-    let witness = timed!(
-        timing,
-        "compute full witness",
-        partition_witness.full_witness()
-    );
+    // When `!has_lookup`, try scattering `partition_witness` straight into VRAM via the cached
+    // per-circuit `representative_map`, avoiding CPU `full_witness()` + `canonicalize_into`.
+    let mut partition_witness = Some(partition_witness);
+    let mut witness_opt: Option<MatrixWitness<F>> = None;
+    #[cfg(feature = "cuda")]
+    let gpu_pw_wires = if can_prove_on_gpu && !has_lookup
+        && partition_witness.as_ref().is_some_and(|pw| {
+            core::ptr::eq(pw.representative_map.as_ptr(), prover_data.representative_map.as_ptr())
+                && pw.representative_map.len() == prover_data.representative_map.len()
+        })
+    {
+        let digest_elems = crate::plonk::config::GenericHashOut::to_vec(&prover_data.circuit_digest);
+        let circuit_digest = if digest_elems.len() >= 4 {
+            [
+                digest_elems[0].to_canonical_u64(),
+                digest_elems[1].to_canonical_u64(),
+                digest_elems[2].to_canonical_u64(),
+                digest_elems[3].to_canonical_u64(),
+            ]
+        } else {
+            let mut k = [0u64; 4];
+            for (dst, src) in k.iter_mut().zip(digest_elems.iter()) {
+                *dst = src.to_canonical_u64();
+            }
+            k
+        };
+        crate::util::stage_log::range("commit:wires", || {
+            crate::gpu::try_commit_partition_witness::<F, C::Hasher>(
+                prover_data.representative_map.token_id(),
+                circuit_digest,
+                partition_witness.as_ref().expect("partition witness"),
+                config.fri_config.rate_bits,
+                config.zero_knowledge && PlonkOracle::WIRES.blinding,
+                config.fri_config.cap_height,
+            )
+            .ok()
+        })
+    } else {
+        None
+    };
+    #[cfg(not(feature = "cuda"))]
+    let gpu_pw_wires: Option<(crate::hash::merkle_tree::MerkleTree<F, C::Hasher>, Vec<crate::field::polynomial::PolynomialCoeffs<F>>)> = None;
 
-    let wires_values: Vec<PolynomialValues<F>> = timed!(
-        timing,
-        "compute wire polynomials",
-        witness
-            .wire_values
-            .par_iter()
-            .map(|column| PolynomialValues::new(column.clone()))
-            .collect()
-    );
-
-    let wires_commitment = timed!(
-        timing,
-        "compute wires commitment",
-        PolynomialBatch::<F, C, D>::from_values(
-            wires_values,
-            config.fri_config.rate_bits,
-            config.zero_knowledge && PlonkOracle::WIRES.blinding,
-            config.fri_config.cap_height,
+    let mut wires_commitment = if let Some((merkle_tree, polynomials)) = gpu_pw_wires {
+        PolynomialBatch {
+            degree_log: common_data.degree_bits(),
+            polynomials,
+            merkle_tree,
+            rate_bits: config.fri_config.rate_bits,
+            blinding: config.zero_knowledge && PlonkOracle::WIRES.blinding,
+        }
+    } else {
+        let witness = timed!(
             timing,
-            prover_data.fft_root_table.as_ref(),
-        )?
-    );
+            "compute full witness",
+            partition_witness.take().expect("partition witness").full_witness()
+        );
+        // Interpolated on the device, the wires are read straight from the witness; the CPU path
+        // takes owned copies.
+        #[cfg(feature = "cuda")]
+        let gpu_wires = crate::util::stage_log::range("commit:wires", || {
+            if !can_prove_on_gpu {
+                return None;
+            }
+            let columns: Vec<&[F]> = witness.wire_values.iter().map(|c| c.as_slice()).collect();
+            crate::gpu::try_commit_value_columns::<F, C::Hasher>(
+                &columns,
+                config.fri_config.rate_bits,
+                config.zero_knowledge && PlonkOracle::WIRES.blinding,
+                config.fri_config.cap_height,
+            )
+            .ok()
+        });
+        #[cfg(not(feature = "cuda"))]
+        let gpu_wires: Option<(crate::hash::merkle_tree::MerkleTree<F, C::Hasher>, Vec<crate::field::polynomial::PolynomialCoeffs<F>>)> = None;
+        let batch = match gpu_wires {
+            Some((merkle_tree, polynomials)) => PolynomialBatch {
+                degree_log: common_data.degree_bits(),
+                polynomials,
+                merkle_tree,
+                rate_bits: config.fri_config.rate_bits,
+                blinding: config.zero_knowledge && PlonkOracle::WIRES.blinding,
+            },
+            None => {
+                let wires_values: Vec<PolynomialValues<F>> = timed!(
+                    timing,
+                    "compute wire polynomials",
+                    witness
+                        .wire_values
+                        .par_iter()
+                        .map(|column| PolynomialValues::new(column.clone()))
+                        .collect()
+                );
+                timed!(
+                    timing,
+                    "compute wires commitment",
+                    crate::util::stage_log::range("commit:wires", || PolynomialBatch::<F, C, D>::from_values(
+                        wires_values,
+                        config.fri_config.rate_bits,
+                        config.zero_knowledge && PlonkOracle::WIRES.blinding,
+                        config.fri_config.cap_height,
+                        timing,
+                        prover_data.fft_root_table.as_ref(),
+                    ))?
+                )
+            }
+        };
+        witness_opt = Some(witness);
+        batch
+    };
 
+    if let Some(l) = stage_log.as_mut() {
+        l.mark("wires_commitment");
+    }
     let mut challenger = Challenger::<F, C::Hasher>::new();
 
     // Observe the FRI config
@@ -217,42 +327,118 @@ where
         common_data.quotient_degree_factor < common_data.config.num_routed_wires,
         "When the number of routed wires is smaller that the degree, we should change the logic to avoid computing partial products."
     );
-    let mut partial_products_and_zs = timed!(
-        timing,
-        "compute partial products",
-        all_wires_permutation_partial_products(&witness, &betas, &gammas, prover_data, common_data)
-    );
-
-    // Z is expected at the front of our batch; see `zs_range` and `partial_products_range`.
-    let plonk_z_vecs = partial_products_and_zs
-        .iter_mut()
-        .map(|partial_products_and_z| partial_products_and_z.pop().unwrap())
-        .collect();
-    let zs_partial_products = [plonk_z_vecs, partial_products_and_zs.concat()].concat();
-
-    // All lookup polys: RE and partial SLDCs.
-    let lookup_polys =
-        compute_all_lookup_polys(&witness, &deltas, prover_data, common_data, has_lookup);
-
-    let zs_partial_products_lookups = if has_lookup {
-        [zs_partial_products, lookup_polys].concat()
+    // Zero-roundtrip path (`!has_lookup`): compute partial products + Z directly into VRAM
+    // (`ROLE_ZS_VALUES`) and commit straight from device memory without 42 MB D2H + H2D.
+    #[cfg(feature = "cuda")]
+    let gpu_dev_zs: Option<PolynomialBatch<F, C, D>> = if can_prove_on_gpu && !has_lookup {
+        let dev_cols = timed!(
+            timing,
+            "compute partial products",
+            crate::util::stage_log::range("prove:partial_products", || {
+                crate::gpu::perm::partial_products_to_device(&betas, &gammas, prover_data, common_data)
+            })
+        );
+        if let Some(out_cols) = dev_cols {
+            if let Some(l) = stage_log.as_mut() {
+                l.mark("partial_products");
+            }
+            let committed = timed!(
+                timing,
+                "commit to partial products, Z's and, if any, lookup polynomials",
+                crate::util::stage_log::range("commit:zs", || {
+                    crate::gpu::try_commit_device_values::<F, C::Hasher>(
+                        crate::gpu::ROLE_ZS_VALUES,
+                        out_cols,
+                        common_data.degree_bits(),
+                        config.fri_config.rate_bits,
+                        config.zero_knowledge && PlonkOracle::ZS_PARTIAL_PRODUCTS.blinding,
+                        config.fri_config.cap_height,
+                    )
+                    .ok()
+                })
+            );
+            committed.map(|(merkle_tree, polynomials)| PolynomialBatch {
+                degree_log: common_data.degree_bits(),
+                polynomials,
+                merkle_tree,
+                rate_bits: config.fri_config.rate_bits,
+                blinding: config.zero_knowledge && PlonkOracle::ZS_PARTIAL_PRODUCTS.blinding,
+            })
+        } else {
+            None
+        }
     } else {
-        zs_partial_products
+        None
+    };
+    #[cfg(not(feature = "cuda"))]
+    let gpu_dev_zs: Option<PolynomialBatch<F, C, D>> = None;
+
+    let mut partial_products_zs_and_lookup_commitment = if let Some(batch) = gpu_dev_zs {
+        batch
+    } else {
+        let witness = witness_opt.unwrap_or_else(|| {
+            timed!(
+                timing,
+                "compute full witness",
+                partition_witness.take().expect("partition witness").full_witness()
+            )
+        });
+        let mut partial_products_and_zs = timed!(
+            timing,
+            "compute partial products",
+            crate::util::stage_log::range("prove:partial_products", || {
+                #[cfg(feature = "cuda")]
+                if let Some(v) = can_prove_on_gpu.then(|| {
+                    crate::gpu::perm::partial_products(&witness, &betas, &gammas, prover_data, common_data)
+                }).flatten() {
+                    #[cfg(test)]
+                    assert!(
+                        v == all_wires_permutation_partial_products(&witness, &betas, &gammas, prover_data, common_data),
+                        "GPU partial products differ from the CPU"
+                    );
+                    return v;
+                }
+                all_wires_permutation_partial_products(&witness, &betas, &gammas, prover_data, common_data)
+            })
+        );
+
+        if let Some(l) = stage_log.as_mut() {
+            l.mark("partial_products");
+        }
+        // Z is expected at the front of our batch; see `zs_range` and `partial_products_range`.
+        let plonk_z_vecs = partial_products_and_zs
+            .iter_mut()
+            .map(|partial_products_and_z| partial_products_and_z.pop().unwrap())
+            .collect();
+        let zs_partial_products = [plonk_z_vecs, partial_products_and_zs.concat()].concat();
+
+        // All lookup polys: RE and partial SLDCs.
+        let lookup_polys =
+            compute_all_lookup_polys(&witness, &deltas, prover_data, common_data, has_lookup);
+
+        let zs_partial_products_lookups = if has_lookup {
+            [zs_partial_products, lookup_polys].concat()
+        } else {
+            zs_partial_products
+        };
+
+        timed!(
+            timing,
+            "commit to partial products, Z's and, if any, lookup polynomials",
+            crate::util::stage_log::range("commit:zs", || PolynomialBatch::from_values(
+                zs_partial_products_lookups,
+                config.fri_config.rate_bits,
+                config.zero_knowledge && PlonkOracle::ZS_PARTIAL_PRODUCTS.blinding,
+                config.fri_config.cap_height,
+                timing,
+                prover_data.fft_root_table.as_ref(),
+            ))?
+        )
     };
 
-    let partial_products_zs_and_lookup_commitment = timed!(
-        timing,
-        "commit to partial products, Z's and, if any, lookup polynomials",
-        PolynomialBatch::from_values(
-            zs_partial_products_lookups,
-            config.fri_config.rate_bits,
-            config.zero_knowledge && PlonkOracle::ZS_PARTIAL_PRODUCTS.blinding,
-            config.fri_config.cap_height,
-            timing,
-            prover_data.fft_root_table.as_ref(),
-        )?
-    );
-
+    if let Some(l) = stage_log.as_mut() {
+        l.mark("zs_commitment");
+    }
     challenger.observe_cap::<C::Hasher>(&partial_products_zs_and_lookup_commitment.merkle_tree.cap);
 
     let alphas = challenger.get_n_challenges(num_challenges);
@@ -260,7 +446,7 @@ where
     let pre_transposed_quotient_polys = timed!(
         timing,
         "compute quotient polys",
-        compute_quotient_polys_pre_transpose::<F, C, D>(
+        crate::util::stage_log::range("prove:quotient_polys", || compute_quotient_polys_pre_transpose::<F, C, D>(
             common_data,
             prover_data,
             &public_inputs_hash,
@@ -270,24 +456,109 @@ where
             &gammas,
             &deltas,
             &alphas,
-        )
+        ))
     );
 
-    let quotient_polys_commitment = timed!(
+    if let Some(l) = stage_log.as_mut() {
+        l.mark("quotient_polys");
+    }
+    #[cfg(feature = "cuda")]
+    let gpu_quotient_device = can_prove_on_gpu
+        .then(|| crate::gpu::quotient::take_device_coeffs(common_data.degree_bits()))
+        .flatten();
+    #[cfg(feature = "cuda")]
+    let gpu_quotient_coeffs = if can_prove_on_gpu && gpu_quotient_device.is_none() {
+        crate::gpu::quotient::take_coeffs::<F>()
+    } else {
+        None
+    };
+    #[cfg(not(feature = "cuda"))]
+    let gpu_quotient_coeffs: Option<Vec<crate::field::polynomial::PolynomialCoeffs<F>>> = None;
+    let mut quotient_polys_commitment = timed!(
         timing,
         "commit to quotient polys",
-        C::Compute::transpose_and_compute_from_coeffs(
-            timing,
-            pre_transposed_quotient_polys,
-            quotient_degree,
-            degree,
-            config.fri_config.rate_bits,
-            config.zero_knowledge && PlonkOracle::QUOTIENT.blinding,
-            config.fri_config.cap_height,
-            prover_data.fft_root_table.as_ref(),
-        )?
+        crate::util::stage_log::range("commit:quotient", || {
+            #[cfg(feature = "cuda")]
+            if let Some((ptr, cols)) = gpu_quotient_device {
+                let blinding = config.zero_knowledge && PlonkOracle::QUOTIENT.blinding;
+                if let Ok(merkle_tree) = crate::gpu::try_commit_device_coeffs::<F, C::Hasher>(
+                    ptr,
+                    cols,
+                    common_data.degree_bits(),
+                    config.fri_config.rate_bits,
+                    blinding,
+                    config.fri_config.cap_height,
+                ) {
+                    return Ok(PolynomialBatch {
+                        degree_log: common_data.degree_bits(),
+                        polynomials: Vec::new(),
+                        merkle_tree,
+                        rate_bits: config.fri_config.rate_bits,
+                        blinding,
+                    });
+                }
+                let chunks = crate::gpu::download_kept_coeffs::<F>(
+                    crate::gpu::ROLE_QUOTIENT_COEFFS,
+                    common_data.degree_bits(),
+                )
+                .map_err(|e| anyhow::anyhow!("failed to recover device-resident quotient coefficients: {e}"))?;
+                ensure!(
+                    chunks.len() == cols,
+                    "device-resident quotient coefficients count mismatch: got {}, expected {}",
+                    chunks.len(),
+                    cols
+                );
+                return C::Compute::compute_from_coeffs(
+                    timing,
+                    chunks,
+                    config.fri_config.cap_height,
+                    config.fri_config.rate_bits,
+                    blinding,
+                    prover_data.fft_root_table.as_ref(),
+                );
+            }
+            match gpu_quotient_coeffs {
+                // The GPU's coefficients: split into degree-n chunks as `transpose_and_compute_from_coeffs` does.
+                Some(polys) => {
+                    #[cfg(test)]
+                    for (p, v) in polys.iter().zip(crate::util::transpose(&pre_transposed_quotient_polys)) {
+                        assert!(p.coeffs == PolynomialValues::new(v).coset_ifft(F::coset_shift()).coeffs, "GPU quotient coefficients differ from the CPU");
+                    }
+                    let chunks = polys
+                        .into_par_iter()
+                        .flat_map(|mut quotient_poly| {
+                            quotient_poly.trim_to_len(quotient_degree).expect(
+                                "Quotient has failed, the vanishing polynomial is not divisible by Z_H",
+                            );
+                            quotient_poly.chunks(degree)
+                        })
+                        .collect();
+                    C::Compute::compute_from_coeffs(
+                        timing,
+                        chunks,
+                        config.fri_config.cap_height,
+                        config.fri_config.rate_bits,
+                        config.zero_knowledge && PlonkOracle::QUOTIENT.blinding,
+                        prover_data.fft_root_table.as_ref(),
+                    )
+                }
+                None => C::Compute::transpose_and_compute_from_coeffs(
+                    timing,
+                    pre_transposed_quotient_polys,
+                    quotient_degree,
+                    degree,
+                    config.fri_config.rate_bits,
+                    config.zero_knowledge && PlonkOracle::QUOTIENT.blinding,
+                    config.fri_config.cap_height,
+                    prover_data.fft_root_table.as_ref(),
+                ),
+            }
+        })?
     );
 
+    if let Some(l) = stage_log.as_mut() {
+        l.mark("quotient_commitment");
+    }
     challenger.observe_cap::<C::Hasher>(&quotient_polys_commitment.merkle_tree.cap);
 
     let zeta = challenger.get_extension_challenge::<D>();
@@ -303,23 +574,71 @@ where
     let openings = timed!(
         timing,
         "construct the opening set, including lookups",
-        OpeningSet::new(
-            zeta,
-            g,
-            &prover_data.constants_sigmas_commitment,
-            &wires_commitment,
-            &partial_products_zs_and_lookup_commitment,
-            &quotient_polys_commitment,
-            common_data
-        )
+        crate::util::stage_log::range("prove:openings", || -> Result<OpeningSet<F, D>> {
+            #[cfg(feature = "cuda")]
+            if let Some(o) = can_prove_on_gpu.then(|| crate::gpu::open::openings::<F, C, D>(
+                zeta,
+                g,
+                &prover_data.constants_sigmas_commitment,
+                &wires_commitment,
+                &partial_products_zs_and_lookup_commitment,
+                &quotient_polys_commitment,
+                common_data,
+                crate::plonk::config::GenericHashOut::to_vec(&prover_data.circuit_digest)[0].to_canonical_u64(),
+            )).flatten() {
+                #[cfg(test)]
+                assert!(
+                    o == OpeningSet::new(
+                        zeta,
+                        g,
+                        &prover_data.constants_sigmas_commitment,
+                        &wires_commitment,
+                        &partial_products_zs_and_lookup_commitment,
+                        &quotient_polys_commitment,
+                        common_data
+                    ),
+                    "GPU openings differ from the CPU"
+                );
+                return Ok(o);
+            }
+            #[cfg(feature = "cuda")]
+            if can_prove_on_gpu {
+                let expected_zs =
+                    common_data.num_zs_partial_products_polys() + common_data.num_all_lookup_polys();
+                let expected_q = num_challenges * common_data.quotient_degree_factor;
+                crate::gpu::ensure_host_coeffs(&mut wires_commitment, crate::gpu::ROLE_WIRES_COEFFS, config.num_wires)?;
+                crate::gpu::ensure_host_coeffs(&mut partial_products_zs_and_lookup_commitment, crate::gpu::ROLE_ZS_COEFFS, expected_zs)?;
+                crate::gpu::ensure_host_coeffs(&mut quotient_polys_commitment, crate::gpu::ROLE_QUOTIENT_COEFFS, expected_q)?;
+            }
+            Ok(OpeningSet::new(
+                zeta,
+                g,
+                &prover_data.constants_sigmas_commitment,
+                &wires_commitment,
+                &partial_products_zs_and_lookup_commitment,
+                &quotient_polys_commitment,
+                common_data,
+            ))
+        })?
     );
-    challenger.observe_openings(&openings.to_fri_openings());
+    if let Some(l) = stage_log.as_mut() {
+        l.mark("openings");
+    }
+    let fri_openings = openings.to_fri_openings();
+    challenger.observe_openings(&fri_openings);
     let instance = common_data.get_fri_instance(zeta);
+    #[cfg(feature = "cuda")]
+    if can_prove_on_gpu {
+        crate::gpu::fri::set_context(
+            crate::plonk::config::GenericHashOut::to_vec(&prover_data.circuit_digest)[0].to_canonical_u64(),
+            &fri_openings,
+        );
+    }
 
     let opening_proof = timed!(
         timing,
         "compute opening proofs",
-        PolynomialBatch::<F, C, D>::prove_openings(
+        crate::util::stage_log::range("prove:fri", || PolynomialBatch::<F, C, D>::try_prove_openings(
             &instance,
             &[
                 &prover_data.constants_sigmas_commitment,
@@ -332,9 +651,12 @@ where
             None,
             None,
             timing,
-        )
+        ))?
     );
 
+    if let Some(l) = stage_log.as_mut() {
+        l.mark("fri_opening_proof");
+    }
     let proof = Proof::<F, C, D> {
         wires_cap: wires_commitment.merkle_tree.cap,
         plonk_zs_partial_products_cap: partial_products_zs_and_lookup_commitment.merkle_tree.cap,
@@ -342,6 +664,9 @@ where
         openings,
         opening_proof,
     };
+    if let Some(l) = stage_log {
+        l.finish();
+    }
     Ok(ProofWithPublicInputs::<F, C, D> {
         proof,
         public_inputs,
@@ -391,39 +716,50 @@ fn wires_permutation_partial_products_and_zs<
     let subgroup = &prover_data.subgroup;
     let k_is = &common_data.k_is;
     let num_prods = common_data.num_partial_products;
-    let all_quotient_chunk_products = subgroup
-        .par_iter()
+    // The product of each chunk of `degree` quotients num_j / den_j, computed as
+    // (prod num_j) / (prod den_j): the same values with one division per chunk, and the chunk
+    // denominators of many points inverted together.
+    let num_routed = common_data.config.num_routed_wires;
+    let num_chunks = num_routed.div_ceil(degree);
+    let n = subgroup.len();
+    let mut chunk_nums = vec![F::ZERO; n * num_chunks];
+    let mut chunk_dens = vec![F::ZERO; n * num_chunks];
+    chunk_nums
+        .par_chunks_mut(num_chunks)
+        .zip(chunk_dens.par_chunks_mut(num_chunks))
+        .zip(subgroup.par_iter())
         .enumerate()
-        .map(|(i, &x)| {
+        .for_each(|(i, ((nums, dens), &x))| {
             let s_sigmas = &prover_data.sigmas[i];
-            let numerators = (0..common_data.config.num_routed_wires).map(|j| {
-                let wire_value = witness.get_wire(i, j);
-                let k_i = k_is[j];
-                let s_id = k_i * x;
-                wire_value + beta * s_id + gamma
-            });
-            let denominators = (0..common_data.config.num_routed_wires)
-                .map(|j| {
+            for (c, (num, den)) in nums.iter_mut().zip(dens.iter_mut()).enumerate() {
+                let mut np = F::ONE;
+                let mut dp = F::ONE;
+                for j in c * degree..min((c + 1) * degree, num_routed) {
                     let wire_value = witness.get_wire(i, j);
-                    let s_sigma = s_sigmas[j];
-                    wire_value + beta * s_sigma + gamma
-                })
-                .collect::<Vec<_>>();
-            let denominator_invs = F::batch_multiplicative_inverse(&denominators);
-            let quotient_values = numerators
-                .zip(denominator_invs)
-                .map(|(num, den_inv)| num * den_inv)
-                .collect::<Vec<_>>();
-
-            quotient_chunk_products(&quotient_values, degree)
-        })
-        .collect::<Vec<_>>();
+                    let s_id = k_is[j] * x;
+                    np *= wire_value + beta * s_id + gamma;
+                    dp *= wire_value + beta * s_sigmas[j] + gamma;
+                }
+                *num = np;
+                *den = dp;
+            }
+        });
+    const INVERSE_BATCH: usize = 1 << 12;
+    chunk_nums
+        .par_chunks_mut(INVERSE_BATCH)
+        .zip(chunk_dens.par_chunks(INVERSE_BATCH))
+        .for_each(|(nums, dens)| {
+            for (num, inv) in nums.iter_mut().zip(F::batch_multiplicative_inverse(dens)) {
+                *num *= inv;
+            }
+        });
+    let all_quotient_chunk_products = chunk_nums.chunks(num_chunks);
 
     let mut z_x = F::ONE;
-    let mut all_partial_products_and_zs = Vec::with_capacity(all_quotient_chunk_products.len());
+    let mut all_partial_products_and_zs = Vec::with_capacity(n);
     for quotient_chunk_products in all_quotient_chunk_products {
         let mut partial_products_and_z_gx =
-            partial_products_and_z_gx(z_x, &quotient_chunk_products);
+            partial_products_and_z_gx(z_x, quotient_chunk_products);
         // The last term is Z(gx), but we replace it with Z(x), otherwise Z would end up shifted.
         swap(&mut z_x, &mut partial_products_and_z_gx[num_prods]);
         all_partial_products_and_zs.push(partial_products_and_z_gx);
@@ -593,8 +929,96 @@ fn compute_all_lookup_polys<
 
 const BATCH_SIZE: usize = 32;
 
-
+/// The quotient polynomials' values on the quotient domain: on the GPU when possible
+/// (`PLONKY2_GPU_QUOTIENT=1`, feature `cuda`), otherwise on the CPU.
+#[allow(clippy::too_many_arguments)]
 fn compute_quotient_polys_pre_transpose<
+    'a,
+    F: RichField + Extendable<D>,
+    C: GenericConfig<D, F = F>,
+    const D: usize,
+>(
+    common_data: &CommonCircuitData<F, D>,
+    prover_data: &'a ProverOnlyCircuitData<F, C, D>,
+    public_inputs_hash: &<<C as GenericConfig<D>>::InnerHasher as Hasher<F>>::Hash,
+    wires_commitment: &'a PolynomialBatch<F, C, D>,
+    zs_partial_products_and_lookup_commitment: &'a PolynomialBatch<F, C, D>,
+    betas: &[F],
+    gammas: &[F],
+    deltas: &[F],
+    alphas: &[F],
+) -> Vec<Vec<F>> {
+    let cpu = || {
+        compute_quotient_polys_cpu::<F, C, D>(
+            common_data,
+            prover_data,
+            public_inputs_hash,
+            wires_commitment,
+            zs_partial_products_and_lookup_commitment,
+            betas,
+            gammas,
+            deltas,
+            alphas,
+        )
+    };
+    #[cfg(feature = "cuda")]
+    if crate::gpu::gpu_available() {
+        use crate::gpu::quotient;
+        let pih = crate::plonk::config::GenericHashOut::to_vec(public_inputs_hash);
+        let zs = zs_partial_products_and_lookup_commitment;
+        match quotient::try_compute::<F, C, D>(
+            common_data,
+            prover_data,
+            &pih,
+            wires_commitment,
+            zs,
+            betas,
+            gammas,
+            alphas,
+        ) {
+            Ok(mut gpu) => {
+                if !gpu.needs_check() {
+                    // With the coefficients from the GPU the commitment needs no values (tests
+                    // still return them, to compare the coefficients with the CPU's).
+                    if gpu.stash_coeffs() && !cfg!(test) {
+                        return Vec::new();
+                    }
+                    return gpu.values();
+                }
+                let values = gpu.values();
+                let expected = cpu();
+                let Some(k) = (0..expected.len()).find(|&k| values[k] != expected[k]) else {
+                    gpu.passed();
+                    gpu.stash_coeffs();
+                    return values;
+                };
+                quotient::record_mismatch();
+                gpu.failed();
+                let why = quotient::diagnose::<F, C, D>(
+                    common_data,
+                    prover_data,
+                    &pih,
+                    wires_commitment,
+                    zs,
+                    betas,
+                    gammas,
+                    alphas,
+                    k,
+                );
+                log::error!("plonky2 GPU quotient differs from the CPU at point {k}: {why}");
+                #[cfg(test)]
+                panic!("GPU quotient differs from the CPU at point {k}: {why}");
+                #[cfg(not(test))]
+                return expected;
+            }
+            Err(_) => quotient::record_cpu(),
+        }
+    }
+    cpu()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_quotient_polys_cpu<
     'a,
     F: RichField + Extendable<D>,
     C: GenericConfig<D, F = F>,
@@ -650,86 +1074,206 @@ fn compute_quotient_polys_pre_transpose<
     let lut_re_poly_evals_refs: Vec<&[F]> =
         lut_re_poly_evals.iter().map(|v| v.as_slice()).collect();
 
-    let points_batches = points.par_chunks(BATCH_SIZE);
-    //let num_batches = points.len().div_ceil(BATCH_SIZE);
+    // The original per-batch evaluation: one point at a time, needed for circuits with lookups.
+    let reference_batch = |indices_batch: &[usize], xs_batch: &[F]| -> Vec<Vec<F>> {
+        let n = xs_batch.len();
+        let mut shifted_xs_batch = Vec::with_capacity(n);
+        let mut local_zs_batch_vecs = Vec::with_capacity(n);
+        let mut next_zs_batch_vecs = Vec::with_capacity(n);
+        let mut local_lookup_batch_vecs = Vec::with_capacity(n);
+        let mut next_lookup_batch_vecs = Vec::with_capacity(n);
+        let mut partial_products_batch_vecs = Vec::with_capacity(n);
+        let mut s_sigmas_batch_vecs = Vec::with_capacity(n);
 
+        let mut local_constants_batch = vec![F::ZERO; n * common_data.num_constants];
+        let mut local_wires_batch = vec![F::ZERO; n * common_data.config.num_wires];
+
+        for (k, (&i, &x)) in indices_batch.iter().zip(xs_batch).enumerate() {
+            shifted_xs_batch.push(F::coset_shift() * x);
+
+            let i_next = (i + next_step) % lde_size;
+            let local_constants_sigmas = prover_data
+                .constants_sigmas_commitment
+                .get_lde_values(i, step);
+            let local_wires = wires_commitment.get_lde_values(i, step);
+            let local_zs_partial_and_lookup =
+                zs_partial_products_and_lookup_commitment.get_lde_values(i, step);
+            let next_zs_partial_and_lookup =
+                zs_partial_products_and_lookup_commitment.get_lde_values(i_next, step);
+
+            s_sigmas_batch_vecs
+                .push(local_constants_sigmas[common_data.sigmas_range()].to_vec());
+            local_zs_batch_vecs
+                .push(local_zs_partial_and_lookup[common_data.zs_range()].to_vec());
+            next_zs_batch_vecs
+                .push(next_zs_partial_and_lookup[common_data.zs_range()].to_vec());
+            partial_products_batch_vecs.push(
+                local_zs_partial_and_lookup[common_data.partial_products_range()].to_vec(),
+            );
+            if has_lookup {
+                local_lookup_batch_vecs
+                    .push(local_zs_partial_and_lookup[common_data.lookup_range()].to_vec());
+                next_lookup_batch_vecs
+                    .push(next_zs_partial_and_lookup[common_data.lookup_range()].to_vec());
+            }
+
+            for (j, &c) in local_constants_sigmas[common_data.constants_range()]
+                .iter()
+                .enumerate()
+            {
+                local_constants_batch[j * n + k] = c;
+            }
+            for (j, &w) in local_wires.iter().enumerate() {
+                local_wires_batch[j * n + k] = w;
+            }
+        }
+
+        let local_zs_batch: Vec<&[F]> =
+            local_zs_batch_vecs.iter().map(|v| v.as_slice()).collect();
+        let next_zs_batch: Vec<&[F]> =
+            next_zs_batch_vecs.iter().map(|v| v.as_slice()).collect();
+        let local_lookup_batch: Vec<&[F]> = local_lookup_batch_vecs
+            .iter()
+            .map(|v| v.as_slice())
+            .collect();
+        let next_lookup_batch: Vec<&[F]> = next_lookup_batch_vecs
+            .iter()
+            .map(|v| v.as_slice())
+            .collect();
+        let partial_products_batch: Vec<&[F]> = partial_products_batch_vecs
+            .iter()
+            .map(|v| v.as_slice())
+            .collect();
+        let s_sigmas_batch: Vec<&[F]> =
+            s_sigmas_batch_vecs.iter().map(|v| v.as_slice()).collect();
+
+        let vars_batch = EvaluationVarsBaseBatch::new(
+            n,
+            &local_constants_batch,
+            &local_wires_batch,
+            public_inputs_hash,
+        );
+
+        eval_vanishing_poly_base_batch::<F, D>(
+            common_data,
+            &indices_batch,
+            &shifted_xs_batch,
+            vars_batch,
+            &local_zs_batch,
+            &next_zs_batch,
+            &local_lookup_batch,
+            &next_lookup_batch,
+            &partial_products_batch,
+            &s_sigmas_batch,
+            betas,
+            gammas,
+            deltas,
+            alphas,
+            &z_h_on_coset,
+            &lut_re_poly_evals_refs,
+        )
+    };
+
+    // Same values as `reference_batch` for circuits without lookups: the LDE rows are gathered
+    // straight into column-major batch buffers and the vanishing terms are evaluated
+    // `P::WIDTH` points at a time.
+    let packed_width = <<F as Packable>::Packing as PackedField>::WIDTH;
+    let packed_batch = |indices_batch: &[usize], xs_batch: &[F]| -> Vec<Vec<F>> {
+        let n = xs_batch.len();
+        let num_routed_wires = common_data.config.num_routed_wires;
+        let num_prods = common_data.num_partial_products;
+        let shifted_xs_batch: Vec<F> = xs_batch.iter().map(|&x| F::coset_shift() * x).collect();
+        let mut local_constants_batch = vec![F::ZERO; n * common_data.num_constants];
+        let mut local_wires_batch = vec![F::ZERO; n * common_data.config.num_wires];
+        let mut s_sigmas_batch = vec![F::ZERO; n * num_routed_wires];
+        let mut local_zs_batch = vec![F::ZERO; n * num_challenges];
+        let mut next_zs_batch = vec![F::ZERO; n * num_challenges];
+        let mut partial_products_batch = vec![F::ZERO; n * num_challenges * num_prods];
+        // Column `c` of point `k` goes to `[c * n + k]`.
+        let scatter = |dst: &mut [F], row: &[F], k: usize| {
+            for (c, &v) in row.iter().enumerate() {
+                dst[c * n + k] = v;
+            }
+        };
+        for (k, &i) in indices_batch.iter().enumerate() {
+            let i_next = (i + next_step) % lde_size;
+            let local_constants_sigmas = prover_data
+                .constants_sigmas_commitment
+                .get_lde_values(i, step);
+            let local_zs_partial = zs_partial_products_and_lookup_commitment.get_lde_values(i, step);
+            let next_zs_partial =
+                zs_partial_products_and_lookup_commitment.get_lde_values(i_next, step);
+            scatter(
+                &mut local_constants_batch,
+                &local_constants_sigmas[common_data.constants_range()],
+                k,
+            );
+            scatter(
+                &mut s_sigmas_batch,
+                &local_constants_sigmas[common_data.sigmas_range()],
+                k,
+            );
+            scatter(
+                &mut local_wires_batch,
+                wires_commitment.get_lde_values(i, step),
+                k,
+            );
+            scatter(&mut local_zs_batch, &local_zs_partial[common_data.zs_range()], k);
+            scatter(&mut next_zs_batch, &next_zs_partial[common_data.zs_range()], k);
+            scatter(
+                &mut partial_products_batch,
+                &local_zs_partial[common_data.partial_products_range()],
+                k,
+            );
+        }
+        let vars_batch = EvaluationVarsBaseBatch::new(
+            n,
+            &local_constants_batch,
+            &local_wires_batch,
+            public_inputs_hash,
+        );
+        eval_vanishing_poly_base_batch_packed::<F, <F as Packable>::Packing, D>(
+            common_data,
+            indices_batch,
+            &shifted_xs_batch,
+            vars_batch,
+            VanishingColumnsBatch {
+                local_zs: &local_zs_batch,
+                next_zs: &next_zs_batch,
+                partial_products: &partial_products_batch,
+                s_sigmas: &s_sigmas_batch,
+            },
+            betas,
+            gammas,
+            alphas,
+            &z_h_on_coset,
+        )
+    };
+
+    let use_packed = !has_lookup && !crate::util::stage_log::quotient_reference();
+    let points_batches = points.par_chunks(BATCH_SIZE);
     let quotient_values: Vec<Vec<F>> = points_batches
         .enumerate()
         .flat_map(|(batch_i, xs_batch)| {
             let n = xs_batch.len();
-            let indices_batch: Vec<usize> = (BATCH_SIZE * batch_i..BATCH_SIZE * batch_i + n).collect();
+            let indices_batch: Vec<usize> =
+                (BATCH_SIZE * batch_i..BATCH_SIZE * batch_i + n).collect();
 
-            let mut shifted_xs_batch = Vec::with_capacity(n);
-            let mut local_zs_batch_vecs = Vec::with_capacity(n);
-            let mut next_zs_batch_vecs = Vec::with_capacity(n);
-            let mut local_lookup_batch_vecs = Vec::with_capacity(n);
-            let mut next_lookup_batch_vecs = Vec::with_capacity(n);
-            let mut partial_products_batch_vecs = Vec::with_capacity(n);
-            let mut s_sigmas_batch_vecs = Vec::with_capacity(n);
+            let mut quotient_values_batch = if use_packed && n % packed_width == 0 {
+                let values = packed_batch(&indices_batch, xs_batch);
+                // Every proof made by the test suite checks the packed path against the original.
+                #[cfg(test)]
+                assert!(
+                    values == reference_batch(&indices_batch, xs_batch),
+                    "packed quotient evaluation differs from the reference in batch {batch_i}"
+                );
+                values
+            } else {
+                reference_batch(&indices_batch, xs_batch)
+            };
 
-            let mut local_constants_batch = vec![F::ZERO; n * common_data.num_constants];
-            let mut local_wires_batch = vec![F::ZERO; n * common_data.config.num_wires];
-
-            for (k, (&i, &x)) in indices_batch.iter().zip(xs_batch).enumerate() {
-                shifted_xs_batch.push(F::coset_shift() * x);
-
-                let i_next = (i + next_step) % lde_size;
-                let local_constants_sigmas = prover_data.constants_sigmas_commitment.get_lde_values(i, step);
-                let local_wires = wires_commitment.get_lde_values(i, step);
-                let local_zs_partial_and_lookup = zs_partial_products_and_lookup_commitment.get_lde_values(i, step);
-                let next_zs_partial_and_lookup = zs_partial_products_and_lookup_commitment.get_lde_values(i_next, step);
-
-                s_sigmas_batch_vecs.push(local_constants_sigmas[common_data.sigmas_range()].to_vec());
-                local_zs_batch_vecs.push(local_zs_partial_and_lookup[common_data.zs_range()].to_vec());
-                next_zs_batch_vecs.push(next_zs_partial_and_lookup[common_data.zs_range()].to_vec());
-                partial_products_batch_vecs.push(local_zs_partial_and_lookup[common_data.partial_products_range()].to_vec());
-                if has_lookup {
-                    local_lookup_batch_vecs.push(local_zs_partial_and_lookup[common_data.lookup_range()].to_vec());
-                    next_lookup_batch_vecs.push(next_zs_partial_and_lookup[common_data.lookup_range()].to_vec());
-                }
-
-                for (j, &c) in local_constants_sigmas[common_data.constants_range()].iter().enumerate() {
-                    local_constants_batch[j * n + k] = c;
-                }
-                for (j, &w) in local_wires.iter().enumerate() {
-                    local_wires_batch[j * n + k] = w;
-                }
-            }
-            
-            let local_zs_batch: Vec<&[F]> = local_zs_batch_vecs.iter().map(|v| v.as_slice()).collect();
-            let next_zs_batch: Vec<&[F]> = next_zs_batch_vecs.iter().map(|v| v.as_slice()).collect();
-            let local_lookup_batch: Vec<&[F]> = local_lookup_batch_vecs.iter().map(|v| v.as_slice()).collect();
-            let next_lookup_batch: Vec<&[F]> = next_lookup_batch_vecs.iter().map(|v| v.as_slice()).collect();
-            let partial_products_batch: Vec<&[F]> = partial_products_batch_vecs.iter().map(|v| v.as_slice()).collect();
-            let s_sigmas_batch: Vec<&[F]> = s_sigmas_batch_vecs.iter().map(|v| v.as_slice()).collect();
-            
-            let vars_batch = EvaluationVarsBaseBatch::new(
-                n,
-                &local_constants_batch,
-                &local_wires_batch,
-                public_inputs_hash,
-            );
-
-            let mut quotient_values_batch = eval_vanishing_poly_base_batch::<F, D>(
-                common_data,
-                &indices_batch,
-                &shifted_xs_batch,
-                vars_batch,
-                &local_zs_batch,
-                &next_zs_batch,
-                &local_lookup_batch,
-                &next_lookup_batch,
-                &partial_products_batch,
-                &s_sigmas_batch,
-                betas,
-                gammas,
-                deltas,
-                alphas,
-                &z_h_on_coset,
-                &lut_re_poly_evals_refs,
-            );
-
-            for (&i, quotient_values) in indices_batch.iter().zip(quotient_values_batch.iter_mut()) {
+            for (&i, quotient_values) in indices_batch.iter().zip(quotient_values_batch.iter_mut())
+            {
                 let denominator_inv = z_h_on_coset.eval_inverse(i);
                 quotient_values
                     .iter_mut()

@@ -1301,7 +1301,7 @@ impl<F: RichField + Extendable<D>, const D: usize> CircuitBuilder<F, D> {
             sigmas: transpose_poly_values(sigma_vecs),
             subgroup,
             public_inputs: self.public_inputs,
-            representative_map: forest.parents,
+            representative_map: crate::plonk::circuit_data::RepresentativeMap::new(forest.parents),
             fft_root_table: Some(fft_root_table),
             circuit_digest,
             lookup_rows: self.lookup_rows.clone(),

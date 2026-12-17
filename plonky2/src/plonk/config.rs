@@ -202,6 +202,24 @@ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
         fft_root_table: Option<&FftRootTable<F>>,
     ) -> anyhow::Result<PolynomialBatch<F, C, D>> {
         //println!("CPU ProverCompute::compute_from_coeffs called");
+        let commit_start = crate::util::stage_log::generators_start();
+        let lg_n = polynomials.first().map_or(0, |p| log2_strict(p.len()));
+        let cols = polynomials.len();
+        #[cfg(feature = "cuda")]
+        let cpu_reason = match crate::gpu::try_commit::<F, C::Hasher>(&polynomials, rate_bits, blinding, cap_height) {
+            Ok(merkle_tree) => {
+                return Ok(PolynomialBatch {
+                    polynomials,
+                    merkle_tree,
+                    degree_log: lg_n,
+                    rate_bits,
+                    blinding,
+                });
+            }
+            Err(reason) => reason,
+        };
+        #[cfg(not(feature = "cuda"))]
+        let cpu_reason = "gpu_not_built";
         const SALT_SIZE: usize = 4;
         let salt_size = if blinding { SALT_SIZE } else { 0 };
 
@@ -211,7 +229,7 @@ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
         let lde_values: Vec<Vec<F>> = timed!(
             timing,
             "generate LDE values",
-            polynomials
+            crate::util::stage_log::acc("lde", || polynomials
                 .par_iter()
                 .map(|p| {
                     p.lde(rate_bits)
@@ -223,17 +241,28 @@ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
                         .into_par_iter()
                         .map(|_| F::rand_vec(degree << rate_bits)),
                 )
-                .collect()
+                .collect())
         );
 
-        let mut leaves = transpose(&lde_values);
-        reverse_index_bits_in_place(&mut leaves);
+        let leaves = crate::util::stage_log::acc("transpose_bitrev", || {
+            let mut leaves = transpose(&lde_values);
+            reverse_index_bits_in_place(&mut leaves);
+            leaves
+        });
 
         let merkle_tree = timed!(
             timing,
             "Merkle tree",
-            <Self as ProverCompute<F, C, D>>::build_merkle_tree(timing, leaves, cap_height)?
+            crate::util::stage_log::acc("merkle", || {
+                <Self as ProverCompute<F, C, D>>::build_merkle_tree(timing, leaves, cap_height)
+            })?
         );
+        #[cfg(feature = "cuda")]
+        crate::gpu::count_cpu_commit();
+        if let Some(t) = commit_start {
+            let s = t.elapsed().as_secs_f64();
+            crate::util::stage_log::commit_event("cpu", cpu_reason, lg_n, rate_bits, cols, 0.0, 0.0, s, 0.0, s);
+        }
         Ok(PolynomialBatch {
             polynomials,
             merkle_tree,
@@ -252,10 +281,20 @@ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
         fft_root_table: Option<&FftRootTable<F>>,
     ) -> anyhow::Result<PolynomialBatch<F, C, D>> {
         //println!("CPU ProverCompute::compute_from_values called");
+        #[cfg(feature = "cuda")]
+        if let Ok((merkle_tree, polynomials)) =
+            crate::gpu::try_commit_values::<F, C::Hasher>(&values, rate_bits, blinding, cap_height)
+        {
+            let degree_log = log2_strict(values[0].len());
+            return Ok(PolynomialBatch { polynomials, merkle_tree, degree_log, rate_bits, blinding });
+        }
         let coeffs = timed!(
             timing,
             "IFFT",
-            values.into_par_iter().map(|v| v.ifft()).collect::<Vec<_>>()
+            crate::util::stage_log::acc("ifft", || values
+                .into_par_iter()
+                .map(|v| v.ifft())
+                .collect::<Vec<_>>())
         );
         Self::compute_from_coeffs(
             timing,
@@ -281,11 +320,13 @@ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
         let quotient_polys: Vec<PolynomialCoeffs<F>> = timed!(
             timing,
             "coset IFFT quotient polys",
-            transpose(&pre_transposed_quotient_polys)
-                .into_par_iter()
-                .map(PolynomialValues::new)
-                .map(|values| values.coset_ifft(F::coset_shift()))
-                .collect::<Vec<_>>()
+            crate::util::stage_log::acc("quotient_coset_ifft", || transpose(
+                &pre_transposed_quotient_polys
+            )
+            .into_par_iter()
+            .map(PolynomialValues::new)
+            .map(|values| values.coset_ifft(F::coset_shift()))
+            .collect::<Vec<_>>())
         );
 
         let all_quotient_poly_chunks: Vec<PolynomialCoeffs<F>> = timed!(

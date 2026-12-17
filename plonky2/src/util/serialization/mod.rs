@@ -332,9 +332,11 @@ pub trait Read {
         let cap_height = self.read_usize()?;
         let cap = self.read_merkle_cap::<F, H>(cap_height)?;
         Ok(MerkleTree {
-            leaves,
+            leaves: leaves.into(),
             digests,
             cap,
+            #[cfg(feature = "cuda")]
+            device_digests: None,
         })
     }
 
@@ -898,7 +900,7 @@ pub trait Read {
             sigmas,
             subgroup,
             public_inputs,
-            representative_map,
+            representative_map: crate::plonk::circuit_data::RepresentativeMap::new(representative_map),
             fft_root_table,
             circuit_digest,
             lookup_rows,
@@ -1423,6 +1425,16 @@ pub trait Write {
         for i in 0..tree.leaves.len() {
             self.write_usize(tree.leaves[i].len())?;
             self.write_field_vec(&tree.leaves[i])?;
+        }
+        #[cfg(feature = "cuda")]
+        if tree.digests.is_empty() {
+            if let Some(ref dev) = tree.device_digests {
+                let digests = (dev.fetch_all)();
+                self.write_hash_vec::<F, H>(&digests)?;
+                self.write_usize(tree.cap.height())?;
+                self.write_merkle_cap(&tree.cap)?;
+                return Ok(());
+            }
         }
         self.write_hash_vec::<F, H>(&tree.digests)?;
         self.write_usize(tree.cap.height())?;

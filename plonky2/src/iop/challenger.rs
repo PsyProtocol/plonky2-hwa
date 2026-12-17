@@ -14,8 +14,8 @@ use crate::plonk::config::{AlgebraicHasher, GenericHashOut, Hasher};
 /// Observes prover messages, and generates challenges by hashing the transcript, a la Fiat-Shamir.
 #[derive(Clone, Debug)]
 pub struct Challenger<F: RichField, H: Hasher<F>> {
-    bn_state: [[u8; 32]; 4],
-    bn_tokens: Vec<[u8; 32]>,
+    bn254_state: [[u8; 32]; 4],
+    bn254_tokens: Vec<[u8; 32]>,
     pub(crate) sponge_state: H::Permutation,
     pub(crate) input_buffer: Vec<F>,
     output_buffer: Vec<F>,
@@ -32,8 +32,8 @@ pub struct Challenger<F: RichField, H: Hasher<F>> {
 impl<F: RichField, H: Hasher<F>> Challenger<F, H> {
     pub fn new() -> Challenger<F, H> {
         Challenger {
-            bn_state: [[0; 32]; 4],
-            bn_tokens: Vec::new(),
+            bn254_state: [[0; 32]; 4],
+            bn254_tokens: Vec::new(),
             sponge_state: H::Permutation::new(core::iter::repeat(F::ZERO)),
             input_buffer: Vec::with_capacity(H::Permutation::RATE),
             output_buffer: Vec::with_capacity(H::Permutation::RATE),
@@ -47,7 +47,7 @@ impl<F: RichField, H: Hasher<F>> Challenger<F, H> {
         self.input_buffer.push(element);
         if H::USE_BN254_TRANSCRIPT {
             if self.input_buffer.len() == 3 {
-                self.bn_flush_words();
+                self.bn254_flush_words();
             }
             return;
         }
@@ -57,25 +57,25 @@ impl<F: RichField, H: Hasher<F>> Challenger<F, H> {
         }
     }
 
-    fn bn_token(&mut self, t: [u8; 32]) {
+    fn bn254_absorb_token(&mut self, t: [u8; 32]) {
         // A full block leaves no pending tokens for get_challenge to detect.
         self.output_buffer.clear();
-        self.bn_tokens.push(t);
-        if self.bn_tokens.len() == 3 {
-            H::bn254_transcript_round(&mut self.bn_state, &self.bn_tokens, 1);
-            self.bn_tokens.clear();
+        self.bn254_tokens.push(t);
+        if self.bn254_tokens.len() == 3 {
+            H::bn254_transcript_round(&mut self.bn254_state, &self.bn254_tokens, 1);
+            self.bn254_tokens.clear();
         }
     }
-    fn bn_flush_words(&mut self) {
+    fn bn254_flush_words(&mut self) {
         if self.input_buffer.is_empty() {
             return;
         }
-        let packet = Self::bn_pack_words(&self.input_buffer);
+        let packet = Self::bn254_pack_words(&self.input_buffer);
         self.input_buffer.clear();
-        self.bn_token(packet);
+        self.bn254_absorb_token(packet);
     }
 
-    fn bn_pack_words(words: &[F]) -> [u8; 32] {
+    fn bn254_pack_words(words: &[F]) -> [u8; 32] {
         // A high length bit distinguishes packets of one, two, or three words.
         let mut packet = [0; 32];
         packet[8 * words.len()] = 1;
@@ -87,16 +87,16 @@ impl<F: RichField, H: Hasher<F>> Challenger<F, H> {
 
     /// Prepare observe_element(nonce) followed by get_challenge() for BN254 grinding.
     /// Observing the nonce discards any previously squeezed outputs.
-    pub(crate) fn bn_pow_response(&self) -> impl Fn(F) -> F {
+    pub(crate) fn bn254_pow_response(&self) -> impl Fn(F) -> F {
         let mut words = [F::ZERO; 3];
         let nonce_index = self.input_buffer.len();
         words[..nonce_index].copy_from_slice(&self.input_buffer);
 
-        let token_index = self.bn_tokens.len();
+        let token_index = self.bn254_tokens.len();
         let mut prefix = [[0; 32]; 3];
-        prefix[..token_index].copy_from_slice(&self.bn_tokens);
-        prefix[token_index] = Self::bn_pack_words(&words[..=nonce_index]);
-        let initial_state = self.bn_state;
+        prefix[..token_index].copy_from_slice(&self.bn254_tokens);
+        prefix[token_index] = Self::bn254_pack_words(&words[..=nonce_index]);
+        let initial_state = self.bn254_state;
 
         move |nonce| {
             let mut state = initial_state;
@@ -145,11 +145,11 @@ impl<F: RichField, H: Hasher<F>> Challenger<F, H> {
             assert_eq!(OH::HASH_SIZE, 32, "BN254 transcript requires 32-byte digests");
             let digest = hash.to_bytes().try_into()
                 .expect("BN254 digest serialization must contain 32 bytes");
-            self.bn_flush_words();
+            self.bn254_flush_words();
             let mut tag = [0; 32];
             tag[25] = 1;
-            self.bn_token(tag);
-            self.bn_token(digest);
+            self.bn254_absorb_token(tag);
+            self.bn254_absorb_token(digest);
             return;
         }
         self.observe_elements(&hash.to_vec())
@@ -165,14 +165,14 @@ impl<F: RichField, H: Hasher<F>> Challenger<F, H> {
         // If we have buffered inputs, we must perform a duplexing so that the challenge will
         // reflect them. Or if we've run out of outputs, we must perform a duplexing to get more.
         if H::USE_BN254_TRANSCRIPT {
-            if !self.input_buffer.is_empty() || !self.bn_tokens.is_empty() {
+            if !self.input_buffer.is_empty() || !self.bn254_tokens.is_empty() {
                 self.output_buffer.clear();
             }
             if self.output_buffer.is_empty() {
-                self.bn_flush_words();
-                let tag = 2 + self.bn_tokens.len() as u64;
-                let v = H::bn254_transcript_round(&mut self.bn_state, &self.bn_tokens, tag);
-                self.bn_tokens.clear();
+                self.bn254_flush_words();
+                let tag = 2 + self.bn254_tokens.len() as u64;
+                let v = H::bn254_transcript_round(&mut self.bn254_state, &self.bn254_tokens, tag);
+                self.bn254_tokens.clear();
                 self.output_buffer.extend(v);
             }
             return self.output_buffer.pop().unwrap();
@@ -460,13 +460,13 @@ mod tests {
         challenger.input_buffer.push(Fp::ONE);
         reference.observe_element(Fp::ONE);
         assert_eq!(challenger.get_challenge(), reference.get_challenge());
-        challenger.bn_tokens.push([0; 32]);
-        reference.bn_token([0; 32]);
+        challenger.bn254_tokens.push([0; 32]);
+        reference.bn254_absorb_token([0; 32]);
         assert_eq!(challenger.get_challenge(), reference.get_challenge());
         for _ in 0..3 {
-            challenger.bn_token([0; 32]);
+            challenger.bn254_absorb_token([0; 32]);
         }
-        assert!(challenger.bn_tokens.is_empty());
+        assert!(challenger.bn254_tokens.is_empty());
         assert!(challenger.output_buffer.is_empty());
     }
 
@@ -479,7 +479,7 @@ mod tests {
             for i in 0..count {
                 challenger.observe_element(Fp::from_canonical_u64(i + 1));
             }
-            let response = challenger.bn_pow_response();
+            let response = challenger.bn254_pow_response();
             for nonce in [Fp::ZERO, Fp::ONE, Fp::NEG_ONE] {
                 let mut reference = challenger.clone();
                 reference.observe_element(nonce);
