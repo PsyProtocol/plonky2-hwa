@@ -1,8 +1,8 @@
 #![cfg(feature = "cuda")]
 
-use std::io::Write;
+use std::io::Write as _;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 
 use plonky2::field::goldilocks_field::GoldilocksField;
@@ -29,18 +29,154 @@ fn build_poseidon_circuit(zero_knowledge: bool, rounds: usize) -> (CircuitData<F
         let h = builder.hash_n_to_hash_no_pad::<PoseidonHash>(state);
         state = h.elements.to_vec();
     }
+    for _ in 0..4_000 {
+        builder.add_gate(plonky2::gates::noop::NoopGate, vec![]);
+    }
     builder.register_public_inputs(&state);
     (builder.build::<C>(), inputs)
 }
 
+fn require_gpu_env() -> bool {
+    std::env::var("PSY_REQUIRE_GPU").ok().as_deref() == Some("1")
+}
+
+fn full_mode_active() -> bool {
+    std::env::var("PLONKY2_GPU").ok().as_deref() == Some("full")
+        || (std::env::var("PLONKY2_GPU").ok().as_deref() == Some("1")
+            && std::env::var("PLONKY2_GPU_FULL").ok().as_deref() == Some("1"))
+}
+
+#[test]
+fn probe_visible_gpu_child() {
+    if std::env::var("PLONKY2_GPU_PIPELINE_CHILD").ok().as_deref() != Some("probe_visible_gpu_child") {
+        return;
+    }
+    // Trigger backend probe/init by committing a minimal batch.
+    let n = 4usize;
+    let values = vec![plonky2::field::polynomial::PolynomialValues::new(vec![F::ONE; n]); 5];
+    let _ = PolynomialBatch::<F, C, D>::from_values(
+        values,
+        3,
+        false,
+        1,
+        &mut plonky2::util::timing::TimingTree::default(),
+        None,
+    );
+    let st = plonky2::gpu::stats();
+    if st.pool_size > 0 {
+        println!("GPU_DETECTED=1");
+    } else {
+        println!("GPU_DETECTED=0");
+    }
+}
+
+fn detect_visible_gpu_in_child() -> bool {
+    static DETECTED: OnceLock<bool> = OnceLock::new();
+    *DETECTED.get_or_init(|| {
+        let exe = std::env::current_exe().expect("current test executable");
+        let out = Command::new(&exe)
+            .env("PLONKY2_GPU_PIPELINE_CHILD", "probe_visible_gpu_child")
+            .env("PLONKY2_GPU", "full")
+            .arg("--exact")
+            .arg("probe_visible_gpu_child")
+            .arg("--nocapture")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output();
+        match out {
+            Ok(o) => o.status.success() && String::from_utf8_lossy(&o.stdout).contains("GPU_DETECTED=1"),
+            Err(_) => false,
+        }
+    })
+}
+
+/// Resolves the `PLONKY2_GPU` mode for isolated child tests.
+/// When `PSY_REQUIRE_GPU=1` or a GPU is detected, never skips silently.
+fn resolve_gpu_mode_for_parent() -> Option<String> {
+    let require = require_gpu_env();
+    let configured = std::env::var("PLONKY2_GPU").unwrap_or_default();
+    let visible = std::env::var("CUDA_VISIBLE_DEVICES").ok();
+
+    if require {
+        assert_ne!(
+            visible.as_deref(),
+            Some(""),
+            "PSY_REQUIRE_GPU=1 cannot pass with empty CUDA_VISIBLE_DEVICES"
+        );
+        if configured.is_empty() {
+            return Some("full".to_string());
+        }
+        assert!(
+            configured == "1" || configured == "full",
+            "PSY_REQUIRE_GPU=1 requires PLONKY2_GPU=1 or full, got {configured:?}"
+        );
+        return Some(configured);
+    }
+
+    if visible.as_deref() == Some("") {
+        return None;
+    }
+    if configured == "1" || configured == "full" {
+        return Some(configured);
+    }
+    if !configured.is_empty() {
+        return None;
+    }
+    if detect_visible_gpu_in_child() {
+        Some("full".to_string())
+    } else {
+        None
+    }
+}
+
+fn run_isolated_gpu_child(child_fn: &str, mode: &str) {
+    let exe = std::env::current_exe().expect("current test executable");
+    let mut cmd = Command::new(&exe);
+    cmd.env("PLONKY2_GPU_PIPELINE_CHILD", child_fn)
+        .env("PLONKY2_GPU", mode)
+        .env("PSY_REQUIRE_GPU", "1");
+    if mode == "1"
+        && std::env::var("PLONKY2_GPU_FULL").ok().as_deref() != Some("1")
+        && std::env::var("PLONKY2_GPU_MIN_LDE_ROWS").unwrap_or_default().is_empty()
+    {
+        cmd.env("PLONKY2_GPU_MIN_LDE_ROWS", "32768");
+    }
+    let out = cmd
+        .arg("--exact")
+        .arg(child_fn)
+        .arg("--nocapture")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap_or_else(|e| panic!("failed to spawn isolated GPU test child {child_fn}: {e}"));
+    let _ = std::io::stdout().write_all(&out.stdout);
+    let _ = std::io::stderr().write_all(&out.stderr);
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+        "isolated GPU test {child_fn} failed (status={:?})",
+        out.status
+    );
+}
+
 #[test]
 fn full_gpu_pipeline_proves_zk_and_non_zk_and_concurrently() {
-    if std::env::var("PLONKY2_GPU").unwrap_or_default().is_empty() {
-        eprintln!("skipping GPU integration test: PLONKY2_GPU is not set");
+    let Some(mode) = resolve_gpu_mode_for_parent() else {
+        eprintln!("skipping GPU integration test: no GPU visible and PSY_REQUIRE_GPU!=1");
+        return;
+    };
+    run_isolated_gpu_child("full_gpu_pipeline_child", &mode);
+}
+
+#[test]
+fn full_gpu_pipeline_child() {
+    if std::env::var("PLONKY2_GPU_PIPELINE_CHILD").ok().as_deref() != Some("full_gpu_pipeline_child") {
         return;
     }
 
     let before = plonky2::gpu::stats();
+    assert_eq!(before.gpu_commits, 0, "child process must start with clean GPU stats");
     let (data_plain, inputs_plain) = build_poseidon_circuit(false, 80);
     let (data_zk, inputs_zk) = build_poseidon_circuit(true, 80);
     let data_plain = Arc::new(data_plain);
@@ -80,22 +216,35 @@ fn full_gpu_pipeline_proves_zk_and_non_zk_and_concurrently() {
     }
 
     let after = plonky2::gpu::stats();
-    assert_eq!(after.gpu_errors, before.gpu_errors, "unexpected GPU errors during full pipeline test");
-    assert_eq!(after.quarantined, before.quarantined, "unexpected quarantined GPU contexts");
-    assert_eq!(after.quotient_mismatch, before.quotient_mismatch, "quotient GPU/CPU mismatch");
-    assert_eq!(after.fri_mismatch, before.fri_mismatch, "FRI GPU/CPU mismatch");
-    assert!(after.gpu_commits > before.gpu_commits, "expected GPU commitments to execute");
-    assert!(after.device_leaf_commits > before.device_leaf_commits, "expected device-resident leaves");
-    assert!(after.intt_commits > before.intt_commits, "expected GPU INTT commitments");
-    assert!(after.open_gpu > before.open_gpu, "expected GPU opening evaluations");
-    assert!(after.fri_gpu > before.fri_gpu, "expected GPU FRI runs");
+    assert!(after.pool_size > 0, "expected initialized GPU backend");
+    assert_eq!(after.gpu_errors, 0, "unexpected GPU errors during full pipeline test");
+    assert_eq!(after.quarantined, 0, "unexpected quarantined GPU contexts");
+    assert_eq!(after.quotient_mismatch, 0, "quotient GPU/CPU mismatch");
+    assert_eq!(after.fri_mismatch, 0, "FRI GPU/CPU mismatch");
+    assert!(after.gpu_commits > 0, "expected GPU commitments to execute");
+    if full_mode_active() {
+        assert!(after.device_leaf_commits > 0, "expected device-resident leaves");
+        assert!(after.intt_commits > 0, "expected GPU INTT commitments");
+        assert!(after.pp_gpu > 0, "expected GPU partial products");
+        assert!(after.quotient_gpu > 0, "expected GPU quotient evaluations");
+        assert!(after.open_gpu > 0, "expected GPU opening evaluations");
+        assert!(after.fri_gpu > 0, "expected GPU FRI runs");
+    }
     assert_eq!(after.pool_free, after.pool_size, "output buffer sets leaked after proofs");
 }
 
 #[test]
 fn multi_challenge_lookup_circuit_proves_and_verifies_on_gpu() {
-    if std::env::var("PLONKY2_GPU").unwrap_or_default().is_empty() {
-        eprintln!("skipping GPU lookup test: PLONKY2_GPU is not set");
+    let Some(mode) = resolve_gpu_mode_for_parent() else {
+        eprintln!("skipping GPU lookup test: no GPU visible and PSY_REQUIRE_GPU!=1");
+        return;
+    };
+    run_isolated_gpu_child("multi_challenge_lookup_child", &mode);
+}
+
+#[test]
+fn multi_challenge_lookup_child() {
+    if std::env::var("PLONKY2_GPU_PIPELINE_CHILD").ok().as_deref() != Some("multi_challenge_lookup_child") {
         return;
     }
 
@@ -112,11 +261,14 @@ fn multi_challenge_lookup_circuit_proves_and_verifies_on_gpu() {
         let out = builder.add_lookup_from_index(inp, lut);
         acc = builder.add(acc, out);
     }
-    // Pad enough Poseidon hashes to cross GPU LDE row threshold and exercise deferred host coeffs
-    // + CPU opening fallback (`gpu::open::openings` returns None when `num_lookup_polys != 0`).
+    // Pad enough gates to cross GPU LDE row threshold (2^15 = 32768) and exercise deferred host
+    // coeffs + CPU opening fallback (`gpu::open::openings` returns None when `num_lookup_polys != 0`).
     let mut state = vec![acc; 4];
     for _ in 0..80 {
         state = builder.hash_n_to_hash_no_pad::<PoseidonHash>(state).elements.to_vec();
+    }
+    for _ in 0..4_000 {
+        builder.add_gate(plonky2::gates::noop::NoopGate, vec![]);
     }
     builder.register_public_inputs(&state);
     let data = builder.build::<C>();
@@ -129,12 +281,31 @@ fn multi_challenge_lookup_circuit_proves_and_verifies_on_gpu() {
     }
     let proof = data.prove(pw).expect("multi-challenge lookup GPU proof failed");
     data.verify(proof).expect("multi-challenge lookup GPU verify failed");
+
+    let after = plonky2::gpu::stats();
+    assert!(after.pool_size > 0, "expected initialized GPU backend");
+    assert_eq!(after.gpu_errors, 0, "unexpected GPU errors during lookup test");
+    assert_eq!(after.quarantined, 0, "unexpected quarantined buffers during lookup test");
+    assert!(after.gpu_commits > 0, "expected GPU commitments for lookup circuit");
+    if full_mode_active() {
+        assert!(after.intt_commits > 0, "expected GPU INTT commitments for lookup circuit");
+        assert!(after.pp_gpu > 0, "expected GPU partial products for lookup circuit");
+    }
+    assert_eq!(after.pool_free, after.pool_size, "output buffer sets leaked after lookup proof");
 }
 
 #[test]
 fn merkle_tree_serialization_roundtrips_custom_and_speedy() {
-    if std::env::var("PLONKY2_GPU").unwrap_or_default().is_empty() {
-        eprintln!("skipping GPU serialization test: PLONKY2_GPU is not set");
+    let Some(mode) = resolve_gpu_mode_for_parent() else {
+        eprintln!("skipping GPU serialization test: no GPU visible and PSY_REQUIRE_GPU!=1");
+        return;
+    };
+    run_isolated_gpu_child("merkle_tree_serialization_child", &mode);
+}
+
+#[test]
+fn merkle_tree_serialization_child() {
+    if std::env::var("PLONKY2_GPU_PIPELINE_CHILD").ok().as_deref() != Some("merkle_tree_serialization_child") {
         return;
     }
 
@@ -184,6 +355,13 @@ fn merkle_tree_serialization_roundtrips_custom_and_speedy() {
         assert!(!speedy_decoded.digests.is_empty(), "speedy serialized merkle tree must include digests");
         assert_eq!(proof_orig.siblings, speedy_decoded.prove(idx).siblings);
     }
+
+    let after = plonky2::gpu::stats();
+    assert!(after.pool_size > 0, "expected initialized GPU backend");
+    assert!(after.gpu_commits > 0, "expected GPU commitment during serialization test");
+    assert_eq!(after.gpu_errors, 0);
+    assert_eq!(after.quarantined, 0);
+    assert_eq!(after.pool_free, after.pool_size);
 }
 
 /// Child of `cuda_feature_no_device_falls_back_to_cpu`. The parent sets `PLONKY2_GPU` and an empty

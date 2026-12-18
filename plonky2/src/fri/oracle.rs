@@ -113,6 +113,25 @@ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
         &slice[..slice.len() - if self.blinding { SALT_SIZE } else { 0 }]
     }
 
+    /// Materializes any device-resident leaf matrix onto the host fallibly.
+    pub(crate) fn try_materialize_leaves(&self) -> anyhow::Result<()> {
+        self.merkle_tree.leaves.try_materialize()
+    }
+
+    /// Fallible version of [`Self::get_lde_values`], propagating device transfer errors.
+    pub(crate) fn try_get_lde_values(&self, index: usize, step: usize) -> anyhow::Result<&[F]> {
+        let index = index * step;
+        let index = reverse_bits(index, self.degree_log + self.rate_bits);
+        let slice = self.merkle_tree.try_get(index)?;
+        let salt = if self.blinding { SALT_SIZE } else { 0 };
+        anyhow::ensure!(
+            slice.len() >= salt,
+            "leaf row length {} smaller than blinding salt {salt}",
+            slice.len()
+        );
+        Ok(&slice[..slice.len() - salt])
+    }
+
     /// Like `get_lde_values`, but fetches LDE values from a batch of `P::WIDTH` points, and returns
     /// packed values.
     pub fn get_lde_values_packed<P>(&self, index_start: usize, step: usize) -> Vec<P>
@@ -196,10 +215,10 @@ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
         let (lde_final_poly, lde_final_values) = match gpu {
             Some(g) if !crate::gpu::fri::check_enabled() => (g.coeffs, FriValues::LeafOrder(g.leaf_values, g.first_tree)),
             gpu => {
+                let (coeffs, values) = Self::final_poly_cpu(instance, oracles, &mut alpha, fri_params, timing)?;
                 if gpu.is_none() {
                     crate::gpu::fri::record_cpu();
                 }
-                let (coeffs, values) = Self::final_poly_cpu(instance, oracles, &mut alpha, fri_params, timing)?;
                 if let Some(g) = gpu {
                     let mut leaf = values.values.clone();
                     crate::util::reverse_index_bits_in_place(&mut leaf);

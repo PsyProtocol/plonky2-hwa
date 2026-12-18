@@ -311,6 +311,7 @@ impl<F: RichField + Extendable<D>, const D: usize> SimpleGenerator<F, D> for Cop
     }
 }
 
+#[cfg(any(test, feature = "test-deterministic-rng"))]
 fn splitmix64(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -338,6 +339,7 @@ impl<F: RichField + Extendable<D>, const D: usize> SimpleGenerator<F, D> for Ran
         _witness: &PartitionWitness<F>,
         out_buffer: &mut GeneratedValues<F>,
     ) -> Result<()> {
+        #[cfg(any(test, feature = "test-deterministic-rng"))]
         let random_value = if crate::util::stage_log::deterministic_random() {
             // Correctness runs only: a fixed function of the target, so proofs are reproducible.
             let key = match self.target {
@@ -348,6 +350,8 @@ impl<F: RichField + Extendable<D>, const D: usize> SimpleGenerator<F, D> for Ran
         } else {
             F::rand()
         };
+        #[cfg(not(any(test, feature = "test-deterministic-rng")))]
+        let random_value = F::rand();
         out_buffer.set_target(self.target, random_value)
     }
 

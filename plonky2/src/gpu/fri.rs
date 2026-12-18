@@ -99,13 +99,24 @@ pub(crate) fn record_mismatch() {
 }
 
 std::thread_local! {
-    /// The current proof's circuit digest (the constants cache key) and opening values, canonical
+    /// The current proof's circuit cache key and opening values, canonical
     /// (a, b) per value in FRI order; set by the prover before `prove_openings`.
-    static CONTEXT: RefCell<Option<(u64, Vec<Vec<[u64; 2]>>)>> = const { RefCell::new(None) };
+    static CONTEXT: RefCell<Option<(CircuitCacheKey, Vec<Vec<[u64; 2]>>)>> = const { RefCell::new(None) };
+}
+
+pub(super) fn take_tls_state() -> Option<(CircuitCacheKey, Vec<Vec<[u64; 2]>>)> {
+    CONTEXT.with(|c| c.borrow_mut().take())
+}
+
+pub(super) fn restore_tls_state(ctx: Option<(CircuitCacheKey, Vec<Vec<[u64; 2]>>)>) {
+    CONTEXT.with(|c| *c.borrow_mut() = ctx);
 }
 
 /// Records what `final_poly` needs from the prover for the next `prove_openings` on this thread.
-pub(crate) fn set_context<F: RichField + Extendable<D>, const D: usize>(digest: u64, openings: &FriOpenings<F, D>) {
+pub(crate) fn set_context<F: RichField + Extendable<D>, const D: usize>(
+    circuit_key: CircuitCacheKey,
+    openings: &FriOpenings<F, D>,
+) {
     if !enabled() || D != 2 {
         return;
     }
@@ -122,7 +133,7 @@ pub(crate) fn set_context<F: RichField + Extendable<D>, const D: usize>(digest: 
                 .collect()
         })
         .collect();
-    CONTEXT.with(|c| *c.borrow_mut() = Some((digest, values)));
+    CONTEXT.with(|c| *c.borrow_mut() = Some((circuit_key, values)));
 }
 
 /// Goldilocks quadratic extension (X^2 = 7) on canonical pairs, for the host-side constants.
@@ -153,7 +164,7 @@ pub(crate) fn final_poly<F: RichField + Extendable<D>, C: GenericConfig<D, F = F
     if !enabled() || FRI_FAILED.load(Ordering::Relaxed) || FAILED.load(Ordering::Relaxed) {
         return None;
     }
-    let (digest, openings) = ctx?;
+    let (circuit_key, openings) = ctx?;
     if TypeId::of::<F>() != TypeId::of::<GoldilocksField>() || D != 2 || oracles.len() != 4 {
         return None;
     }
@@ -273,7 +284,7 @@ pub(crate) fn final_poly<F: RichField + Extendable<D>, C: GenericConfig<D, F = F
 
     let t = Instant::now();
     let result = range("gpu:fri", || {
-        super::quotient::with_constants(digest, &oracles[0].polynomials, lg_n, rate_bits, |cs| {
+        super::quotient::with_constants(circuit_key, &oracles[0].polynomials, lg_n, rate_bits, |cs| {
             base[0] = cs as usize;
             let cols: Vec<u64> = terms.iter().map(|&(o, c)| (base[o] + c * big_n * 8) as u64).collect();
             run(&mut args, &cols, &coef, lg_n, big_n, tree_shape, keep_device_tree)

@@ -177,6 +177,7 @@ mod ffi {
         pub fn cudaSetDeviceFlags(flags: u32) -> i32;
         pub fn cudaStreamSynchronize(stream: *mut c_void) -> i32;
         pub fn cudaEventCreateWithFlags(event: *mut *mut c_void, flags: u32) -> i32;
+        pub fn cudaEventDestroy(event: *mut c_void) -> i32;
         pub fn cudaEventRecord(event: *mut c_void, stream: *mut c_void) -> i32;
         pub fn cudaStreamWaitEvent(stream: *mut c_void, event: *mut c_void, flags: u32) -> i32;
     }
@@ -565,6 +566,8 @@ impl Pinned {
 struct State {
     /// Lane 0: large commitments, and every commitment with one lane.
     lane: Lane,
+    /// Set permanently if a sync failure could not confirm lane 0 idle.
+    retired: bool,
     q: quotient::QuotientBufs,
 }
 
@@ -598,6 +601,38 @@ impl Lane {
         }
         Ok(())
     }
+
+    fn sync_streams_if_any(&self) -> bool {
+        let s_ok = self.stream == 0 || unsafe { ffi::cudaStreamSynchronize(self.stream as *mut c_void) } == 0;
+        let c_ok = self.copy_stream == 0 || unsafe { ffi::cudaStreamSynchronize(self.copy_stream as *mut c_void) } == 0;
+        s_ok && c_ok
+    }
+
+    /// Frees this lane's CUDA/pinned resources once its streams are confirmed idle.
+    fn release_idle(mut self) {
+        self.input.release();
+        for b in &mut self.ws.bufs {
+            b.release();
+        }
+        if self.event != 0 {
+            if unsafe { ffi::cudaEventDestroy(self.event as *mut c_void) } != 0 {
+                unsafe { ffi::cudaGetLastError() };
+            }
+            self.event = 0;
+        }
+        if self.copy_stream != 0 {
+            if unsafe { ffi::cudaStreamDestroy(self.copy_stream as *mut c_void) } != 0 {
+                unsafe { ffi::cudaGetLastError() };
+            }
+            self.copy_stream = 0;
+        }
+        if self.stream != 0 {
+            if unsafe { ffi::cudaStreamDestroy(self.stream as *mut c_void) } != 0 {
+                unsafe { ffi::cudaGetLastError() };
+            }
+            self.stream = 0;
+        }
+    }
 }
 
 /// `PLONKY2_GPU_COMMIT_LANES` (default 4 on >= 16 GiB GPUs with `PLONKY2_GPU=full`, else 1):
@@ -628,50 +663,170 @@ fn workspace_limit() -> usize {
 }
 
 /// Lanes 1.. (created on demand, at most `commit_lanes() - 1`), idle ones in `free`.
-struct ExtraLanes {
+struct ExtraLanesState {
     free: Vec<Lane>,
     created: usize,
+    closed: bool,
 }
 
-static EXTRA_LANES: Mutex<ExtraLanes> = Mutex::new(ExtraLanes { free: Vec::new(), created: 0 });
-static LANE_FREED: Condvar = Condvar::new();
+struct ExtraLanePool {
+    state: Mutex<ExtraLanesState>,
+    freed: Condvar,
+}
+
+impl ExtraLanePool {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(ExtraLanesState {
+                free: Vec::new(),
+                created: 0,
+                closed: false,
+            }),
+            freed: Condvar::new(),
+        }
+    }
+
+    fn close(&self) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.closed = true;
+        drop(s);
+        self.freed.notify_all();
+    }
+}
+
+static EXTRA_LANES: ExtraLanePool = ExtraLanePool::new();
 static EXTRA_LANE_COMMITS: AtomicU64 = AtomicU64::new(0);
 
-/// A lane held by one commitment.
+/// A lane held by one commitment. Callers must invoke [`HeldLane::release`] (when idle is
+/// confirmed) or [`HeldLane::quarantine`] (when idle cannot be confirmed). `Drop` guards against
+/// panic unwinds by checking stream synchronization before releasing.
 enum HeldLane {
-    Main(std::sync::MutexGuard<'static, State>),
-    Extra(Option<Lane>),
+    Main {
+        guard: Option<std::sync::MutexGuard<'static, State>>,
+    },
+    Extra {
+        lane: Option<Lane>,
+        pool: &'static ExtraLanePool,
+    },
 }
 
 impl HeldLane {
     fn lane(&mut self) -> &mut Lane {
         match self {
-            Self::Main(s) => &mut s.lane,
-            Self::Extra(l) => l.as_mut().expect("held"),
+            Self::Main { guard } => &mut guard.as_mut().expect("held").lane,
+            Self::Extra { lane, .. } => lane.as_mut().expect("held"),
+        }
+    }
+
+    /// Releases a lane whose work completed or was confirmed idle.
+    fn release(mut self) {
+        match &mut self {
+            Self::Main { guard } => {
+                drop(guard.take());
+            }
+            Self::Extra { lane, pool } => {
+                if let Some(l) = lane.take() {
+                    let mut s = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if s.closed {
+                        drop(s);
+                        l.release_idle();
+                    } else {
+                        s.free.push(l);
+                        drop(s);
+                        pool.freed.notify_one();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Permanently retires/quarantines a lane whose streams could not be confirmed idle.
+    /// Does NOT return the lane to the free queue and does NOT notify it as available.
+    fn quarantine(mut self) {
+        match &mut self {
+            Self::Main { guard } => {
+                if let Some(mut g) = guard.take() {
+                    g.retired = true;
+                    let old = core::mem::replace(&mut g.lane, Lane::empty());
+                    core::mem::forget(old);
+                }
+            }
+            Self::Extra { lane, .. } => {
+                if let Some(l) = lane.take() {
+                    core::mem::forget(l);
+                }
+            }
         }
     }
 }
 
 impl Drop for HeldLane {
     fn drop(&mut self) {
-        if let Self::Extra(l) = self {
-            if let Some(l) = l.take() {
-                EXTRA_LANES.lock().unwrap_or_else(|e| e.into_inner()).free.push(l);
-                LANE_FREED.notify_one();
+        match self {
+            Self::Main { guard } => {
+                if let Some(mut g) = guard.take() {
+                    if !g.lane.sync_streams_if_any() {
+                        g.retired = true;
+                        let old = core::mem::replace(&mut g.lane, Lane::empty());
+                        core::mem::forget(old);
+                        mark_proof_sync_failed();
+                        FAILED.store(true, Ordering::SeqCst);
+                        QUARANTINED.fetch_add(1, Ordering::Relaxed);
+                        log::error!("plonky2 GPU: main lane dropped without sync confirmation; retiring lane");
+                    }
+                }
+            }
+            Self::Extra { lane, pool } => {
+                if let Some(l) = lane.take() {
+                    if l.sync_streams_if_any() {
+                        let mut s = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if s.closed {
+                            drop(s);
+                            l.release_idle();
+                        } else {
+                            s.free.push(l);
+                            drop(s);
+                            pool.freed.notify_one();
+                        }
+                    } else {
+                        mark_proof_sync_failed();
+                        FAILED.store(true, Ordering::SeqCst);
+                        QUARANTINED.fetch_add(1, Ordering::Relaxed);
+                        log::error!("plonky2 GPU: extra lane dropped without sync confirmation; quarantining lane");
+                        core::mem::forget(l);
+                    }
+                }
             }
         }
     }
 }
 
 /// Lane 0 for large commitments (or with one lane); otherwise any free lane, lane 0 included.
-fn acquire_lane(b: &'static Backend, large: bool) -> HeldLane {
-    let lanes = commit_lanes();
+/// Returns `None` once the backend/pool has failed or the target lane was retired.
+fn acquire_lane(b: &'static Backend, large: bool) -> Option<HeldLane> {
+    acquire_lane_from(&b.state, &EXTRA_LANES, &FAILED, commit_lanes(), large)
+}
+
+fn acquire_lane_from(
+    main_state: &'static Mutex<State>,
+    extra: &'static ExtraLanePool,
+    failed: &AtomicBool,
+    lanes: usize,
+    large: bool,
+) -> Option<HeldLane> {
     if lanes <= 1 || large {
-        return HeldLane::Main(b.state.lock().unwrap_or_else(|e| e.into_inner()));
+        let guard = main_state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.retired || failed.load(Ordering::Acquire) {
+            return None;
+        }
+        return Some(HeldLane::Main { guard: Some(guard) });
     }
     loop {
         {
-            let mut x = EXTRA_LANES.lock().unwrap_or_else(|e| e.into_inner());
+            let mut x = extra.state.lock().unwrap_or_else(|e| e.into_inner());
+            if x.closed || failed.load(Ordering::Acquire) {
+                return None;
+            }
             let lane = match x.free.pop() {
                 Some(l) => Some(l),
                 None if x.created < lanes - 1 => {
@@ -682,17 +837,32 @@ fn acquire_lane(b: &'static Backend, large: bool) -> HeldLane {
             };
             if let Some(l) = lane {
                 EXTRA_LANE_COMMITS.fetch_add(1, Ordering::Relaxed);
-                return HeldLane::Extra(Some(l));
+                return Some(HeldLane::Extra { lane: Some(l), pool: extra });
             }
         }
-        match b.state.try_lock() {
-            Ok(g) => return HeldLane::Main(g),
-            Err(std::sync::TryLockError::Poisoned(e)) => return HeldLane::Main(e.into_inner()),
+        match main_state.try_lock() {
+            Ok(g) => {
+                if !g.retired && !failed.load(Ordering::Acquire) {
+                    return Some(HeldLane::Main { guard: Some(g) });
+                }
+            }
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                let g = e.into_inner();
+                if !g.retired && !failed.load(Ordering::Acquire) {
+                    return Some(HeldLane::Main { guard: Some(g) });
+                }
+            }
             Err(std::sync::TryLockError::WouldBlock) => {}
         }
-        let x = EXTRA_LANES.lock().unwrap_or_else(|e| e.into_inner());
+        let x = extra.state.lock().unwrap_or_else(|e| e.into_inner());
+        if x.closed || failed.load(Ordering::Acquire) {
+            return None;
+        }
+        if !x.free.is_empty() || x.created < lanes - 1 {
+            continue;
+        }
         // Lane 0 frees without a notification: poll it every few hundred microseconds.
-        let _ = LANE_FREED.wait_timeout(x, std::time::Duration::from_micros(300));
+        let _ = extra.freed.wait_timeout(x, std::time::Duration::from_micros(300));
     }
 }
 
@@ -780,10 +950,15 @@ struct OutputSet {
     input: Pinned,
 }
 
+struct PoolState {
+    free: Vec<OutputSet>,
+    closed: bool,
+}
+
 /// Bounded pool of output sets; a claimed set is owned by one commitment until it is rebuilt.
 struct Pool {
     size: usize,
-    free: Mutex<Vec<OutputSet>>,
+    state: Mutex<PoolState>,
     returned: Condvar,
 }
 
@@ -793,13 +968,47 @@ struct OutputGuard {
 }
 
 impl Pool {
-    fn acquire(&'static self) -> OutputGuard {
-        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+    fn new(size: usize) -> Self {
+        Self {
+            size,
+            state: Mutex::new(PoolState {
+                free: (0..size)
+                    .map(|_| OutputSet { leaves: Pinned::empty(), digests: Pinned::empty(), input: Pinned::empty() })
+                    .collect(),
+                closed: false,
+            }),
+            returned: Condvar::new(),
+        }
+    }
+
+    /// Claims an output set, or returns `None` immediately once the pool is closed.
+    fn acquire(&'static self) -> Option<OutputGuard> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if let Some(set) = free.pop() {
-                return OutputGuard { set: Some(set), pool: self };
+            if state.closed {
+                return None;
             }
-            free = self.returned.wait(free).unwrap_or_else(|e| e.into_inner());
+            if let Some(set) = state.free.pop() {
+                return Some(OutputGuard { set: Some(set), pool: self });
+            }
+            state = self.returned.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Permanently closes the pool and wakes all blocked waiters so they fall back to CPU.
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        drop(state);
+        self.returned.notify_all();
+    }
+}
+
+impl OutputGuard {
+    /// Quarantines (leaks) this set permanently so it can never be re-acquired from the pool.
+    fn quarantine(mut self) {
+        if let Some(set) = self.set.take() {
+            core::mem::forget(set);
         }
     }
 }
@@ -807,7 +1016,9 @@ impl Pool {
 impl Drop for OutputGuard {
     fn drop(&mut self) {
         if let Some(set) = self.set.take() {
-            self.pool.free.lock().unwrap_or_else(|e| e.into_inner()).push(set);
+            let mut state = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.free.push(set);
+            drop(state);
             self.pool.returned.notify_one();
         }
     }
@@ -827,12 +1038,36 @@ std::thread_local! {
     static IN_PROOF: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
 }
 
-/// Marks the current thread as proving until dropped. Leaf leases are only granted inside a
-/// proof: their lifetime is bounded by the proof's `PolynomialBatch` values. Commitments made
-/// elsewhere (circuit preprocessing, whose trees live as long as the circuit data) copy their
-/// leaves instead, so they can never hold leases indefinitely.
+struct SavedCaptureFrame {
+    capture_roles: u8,
+    commit_seq: u8,
+    resident: Vec<Resident>,
+    leaf_views: Vec<std::sync::Arc<AtomicBool>>,
+    sync_failed: Option<std::sync::Arc<AtomicBool>>,
+    q_coeffs: Option<(Vec<u64>, usize)>,
+    q_device_coeffs: bool,
+    fri_ctx: Option<(CircuitCacheKey, Vec<Vec<[u64; 2]>>)>,
+}
+
+impl core::fmt::Debug for SavedCaptureFrame {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SavedCaptureFrame")
+            .field("capture_roles", &self.capture_roles)
+            .field("commit_seq", &self.commit_seq)
+            .field("resident_len", &self.resident.len())
+            .finish()
+    }
+}
+
+/// Marks the current thread as proving until dropped (`!Send + !Sync`). Leaf leases are only
+/// granted inside a proof: their lifetime is bounded by the proof's `PolynomialBatch` values.
+/// Nested scopes save and restore outer capture state so inner proofs never clobber outer
+/// resident objects, capture sequences, or sync-failure flags.
 #[derive(Debug)]
-pub struct ProofScope(());
+pub struct ProofScope {
+    saved: Option<SavedCaptureFrame>,
+    _not_send: core::marker::PhantomData<*const ()>,
+}
 
 pub fn proof_scope() -> ProofScope {
     let prev = IN_PROOF.with(|d| {
@@ -840,10 +1075,32 @@ pub fn proof_scope() -> ProofScope {
         d.set(p + 1);
         p
     });
-    if prev == 0 {
+    let saved = if prev > 0 {
+        let (q_coeffs, q_device_coeffs) = quotient::take_tls_state();
+        let fri_ctx = fri::take_tls_state();
+        Some(SavedCaptureFrame {
+            capture_roles: CAPTURE_ROLES.with(|c| c.replace(0)),
+            commit_seq: COMMIT_SEQ.with(|c| c.replace(0)),
+            resident: RESIDENT.with(|r| core::mem::take(&mut *r.borrow_mut())),
+            leaf_views: LEAF_VIEWS.with(|v| core::mem::take(&mut *v.borrow_mut())),
+            sync_failed: PROOF_SYNC_FAILED
+                .with(|f| f.borrow_mut().replace(std::sync::Arc::new(AtomicBool::new(false)))),
+            q_coeffs,
+            q_device_coeffs,
+            fri_ctx,
+        })
+    } else {
+        CAPTURE_ROLES.with(|c| c.set(0));
+        COMMIT_SEQ.with(|c| c.set(0));
         PROOF_SYNC_FAILED.with(|f| *f.borrow_mut() = Some(std::sync::Arc::new(AtomicBool::new(false))));
+        let _ = quotient::take_tls_state();
+        let _ = fri::take_tls_state();
+        None
+    };
+    ProofScope {
+        saved,
+        _not_send: core::marker::PhantomData,
     }
-    ProofScope(())
 }
 
 impl Drop for ProofScope {
@@ -853,9 +1110,34 @@ impl Drop for ProofScope {
             d.set(v);
             v
         });
-        if depth == 0 {
-            CAPTURE_ROLES.with(|c| c.set(0));
-            release_resident();
+        CAPTURE_ROLES.with(|c| c.set(0));
+        COMMIT_SEQ.with(|c| c.set(0));
+        let _ = quotient::take_tls_state();
+        let _ = fri::take_tls_state();
+        release_resident();
+        if let Some(saved) = self.saved.take() {
+            if depth > 0 {
+                CAPTURE_ROLES.with(|c| c.set(saved.capture_roles));
+                COMMIT_SEQ.with(|c| c.set(saved.commit_seq));
+                RESIDENT.with(|r| *r.borrow_mut() = saved.resident);
+                LEAF_VIEWS.with(|v| *v.borrow_mut() = saved.leaf_views);
+                PROOF_SYNC_FAILED.with(|f| *f.borrow_mut() = saved.sync_failed);
+                quotient::restore_tls_state(saved.q_coeffs, saved.q_device_coeffs);
+                fri::restore_tls_state(saved.fri_ctx);
+            } else {
+                for v in saved.leaf_views {
+                    v.store(false, Ordering::SeqCst);
+                }
+                if saved.sync_failed.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                    if !saved.resident.is_empty() {
+                        QUARANTINED.fetch_add(saved.resident.len() as u64, Ordering::Relaxed);
+                    }
+                } else {
+                    for r in saved.resident {
+                        RESIDENT_POOL.give(r.ptr, r.bytes);
+                    }
+                }
+            }
         }
     }
 }
@@ -935,6 +1217,9 @@ pub(crate) struct Resident {
 
 /// Keep the LDEs of this proof's first `roles` commitments on the device.
 pub(crate) fn begin_capture(roles: u8) {
+    if !in_proof() {
+        return;
+    }
     release_resident();
     if roles > 0 {
         PROOF_SYNC_FAILED.with(|f| *f.borrow_mut() = Some(std::sync::Arc::new(AtomicBool::new(false))));
@@ -1011,6 +1296,51 @@ pub(crate) fn ensure_host_coeffs<F: RichField + plonky2_field::extension::Extend
         batch.polynomials.len()
     );
     Ok(())
+}
+
+/// Full circuit identity + layout parameters for GPU caches (`PLANS`, `CONST_CACHE`, `SIGMAS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct CircuitCacheKey {
+    pub circuit_digest: [u64; 4],
+    pub degree_bits: usize,
+    pub rate_bits: usize,
+    pub num_wires: usize,
+    pub num_routed_wires: usize,
+    pub num_constants: usize,
+    pub num_selectors: usize,
+    pub quotient_degree_factor: usize,
+    pub num_gates: usize,
+}
+
+pub(crate) fn circuit_digest_words<F: RichField, H: Hasher<F>>(digest: &H::Hash) -> [u64; 4] {
+    use plonky2_field::types::PrimeField64;
+    let elems = crate::plonk::config::GenericHashOut::to_vec(digest);
+    let mut out = [0u64; 4];
+    for (dst, src) in out.iter_mut().zip(elems.iter()) {
+        *dst = src.to_canonical_u64();
+    }
+    out
+}
+
+pub(crate) fn circuit_cache_key<
+    F: RichField + plonky2_field::extension::Extendable<D>,
+    C: crate::plonk::config::GenericConfig<D, F = F>,
+    const D: usize,
+>(
+    common: &crate::plonk::circuit_data::CommonCircuitData<F, D>,
+    prover_data: &crate::plonk::circuit_data::ProverOnlyCircuitData<F, C, D>,
+) -> CircuitCacheKey {
+    CircuitCacheKey {
+        circuit_digest: circuit_digest_words::<F, C::Hasher>(&prover_data.circuit_digest),
+        degree_bits: common.degree_bits(),
+        rate_bits: common.config.fri_config.rate_bits,
+        num_wires: common.config.num_wires,
+        num_routed_wires: common.config.num_routed_wires,
+        num_constants: common.num_constants,
+        num_selectors: common.selectors_info.num_selectors(),
+        quotient_degree_factor: common.quotient_degree_factor,
+        num_gates: common.gates.len(),
+    }
 }
 
 /// Monotonic per-instance identity for `ProverOnlyCircuitData::representative_map`, preventing
@@ -1584,7 +1914,7 @@ pub fn stats() -> GpuStats {
         pinned_bytes: PINNED_BYTES.load(Ordering::Relaxed),
         pinned_peak_bytes: PINNED_PEAK.load(Ordering::Relaxed),
         pool_size: BACKEND.get().and_then(|b| b.as_ref()).map_or(0, |b| b.pool.size as u64),
-        pool_free: BACKEND.get().and_then(|b| b.as_ref()).map_or(0, |b| b.pool.free.lock().map_or(0, |f| f.len() as u64)),
+        pool_free: BACKEND.get().and_then(|b| b.as_ref()).map_or(0, |b| b.pool.state.lock().map_or(0, |s| s.free.len() as u64)),
         leases_granted: leaf_stat(|p| p.granted.load(Ordering::Relaxed)),
         leases_refused: leaf_stat(|p| p.refused.load(Ordering::Relaxed)),
         leased_bytes: leaf_stat(|p| p.leased_bytes.load(Ordering::Relaxed)),
@@ -1621,7 +1951,7 @@ pub fn stats() -> GpuStats {
         pp_gpu: perm::pp_count(),
         open_gpu: open::open_count(),
         extra_lane_commits: EXTRA_LANE_COMMITS.load(Ordering::Relaxed),
-        extra_lanes: EXTRA_LANES.lock().unwrap_or_else(|e| e.into_inner()).created as u64,
+        extra_lanes: EXTRA_LANES.state.lock().unwrap_or_else(|e| e.into_inner()).created as u64,
     }
 }
 
@@ -1668,14 +1998,12 @@ fn backend() -> Option<&'static Backend> {
             Some(Backend {
                 leaf_pool,
                 min_lde_rows,
-                state: Mutex::new(State { lane: Lane::empty(), q: quotient::QuotientBufs::new() }),
-                pool: Pool {
-                    size: buffers,
-                    free: Mutex::new(
-                        (0..buffers).map(|_| OutputSet { leaves: Pinned::empty(), digests: Pinned::empty(), input: Pinned::empty() }).collect(),
-                    ),
-                    returned: Condvar::new(),
-                },
+                state: Mutex::new(State {
+                    lane: Lane::empty(),
+                    retired: false,
+                    q: quotient::QuotientBufs::new(),
+                }),
+                pool: Pool::new(buffers),
             })
         })
         .as_ref()
@@ -2005,7 +2333,11 @@ fn commit_input<F: RichField, H: Hasher<F>>(
 
     // 1. Claim an exclusive output set (bounded pool).
     let buf_wait_start = Instant::now();
-    let mut out = range("gpu:buffer_wait", || b.pool.acquire());
+    let Some(mut out) = range("gpu:buffer_wait", || b.pool.acquire()) else {
+        drop(lease);
+        drop(kept);
+        return Err("gpu_failed_earlier");
+    };
     let buf_wait = buf_wait_start.elapsed().as_secs_f64();
 
     // 1b. Stage host inputs into the set's pinned staging outside the GPU lock when applicable.
@@ -2015,9 +2347,10 @@ fn commit_input<F: RichField, H: Hasher<F>>(
             match canonicalize_into(&mut set.input, columns, own_lde(lg_n, rate_bits)) {
                 Ok(()) => true,
                 Err(e) => {
+                    fail_backend(b);
                     drop(out);
                     drop(lease);
-                    FAILED.store(true, Ordering::Relaxed);
+                    drop(kept);
                     GPU_ERRORS.fetch_add(1, Ordering::Relaxed);
                     log::error!("plonky2 GPU staging failed, falling back to CPU for the rest of the process: {e}");
                     return Err("gpu_error");
@@ -2031,9 +2364,10 @@ fn commit_input<F: RichField, H: Hasher<F>>(
             match pack_unique_into(&mut set.input, witness, &pin.unique_reps, cols * n) {
                 Ok(()) => true,
                 Err(e) => {
+                    fail_backend(b);
                     drop(out);
                     drop(lease);
-                    FAILED.store(true, Ordering::Relaxed);
+                    drop(kept);
                     GPU_ERRORS.fetch_add(1, Ordering::Relaxed);
                     log::error!("plonky2 GPU witness staging failed, falling back to CPU for the rest of the process: {e}");
                     return Err("gpu_error");
@@ -2047,32 +2381,51 @@ fn commit_input<F: RichField, H: Hasher<F>>(
     // download into the claimed set, all on the lane's streams.
     let large = leaves_bytes > LANE_BIG_BYTES || !own_lde(lg_n, rate_bits) || zeknox_merkle();
     let wait = Instant::now();
-    let mut held = range("gpu:lock_wait", || acquire_lane(b, large));
+    let Some(mut held) = range("gpu:lock_wait", || acquire_lane(b, large)) else {
+        drop(out);
+        drop(lease);
+        drop(kept);
+        return Err("gpu_failed_earlier");
+    };
     let lock_wait = wait.elapsed().as_secs_f64();
     let mut result = range("gpu:device", || {
         run(held.lane(), out.set.as_mut().expect("claimed"), &mut kept, pre_canon, lease_ptr, &input, cols, lg_n, rate_bits, salt_seed, cap_height, capture_role)
     });
-    // Out of device memory while growing buffers (nothing was launched yet): drop the quotient's
-    // caches and try once more.
+    // Track whether idle confirmation was already checked on the OOM path so we never invoke
+    // `confirm_device_idle_after_error` twice for the same failure.
+    let mut idle_checked: Option<bool> = None;
+    // Out of device memory while growing buffers: confirm device idle while keeping the lane
+    // held, drop quotient/rep-map caches, and try once more.
     if let Err(ref e) = result {
-        if e.contains("out of memory") && confirm_device_idle_after_error() {
-            unsafe { ffi::cudaGetLastError() };
-            match &mut held {
-                HeldLane::Main(state) => quotient::release_device_caches(&mut state.q),
-                HeldLane::Extra(_) => quotient::release_device_caches(&mut b.state.lock().unwrap_or_else(|e| e.into_inner()).q),
+        if e.contains("out of memory") {
+            let idle = confirm_device_idle_after_error();
+            if idle {
+                unsafe { ffi::cudaGetLastError() };
+                match &mut held {
+                    HeldLane::Main { guard } => {
+                        let s = guard.as_mut().expect("held");
+                        quotient::release_device_caches(&mut s.q);
+                    }
+                    HeldLane::Extra { .. } => {
+                        quotient::release_device_caches(&mut b.state.lock().unwrap_or_else(|e| e.into_inner()).q);
+                    }
+                }
+                clear_rep_map_cache();
+                OOM_RETRIES.fetch_add(1, Ordering::Relaxed);
+                result = range("gpu:device", || {
+                    run(held.lane(), out.set.as_mut().expect("claimed"), &mut kept, pre_canon, lease_ptr, &input, cols, lg_n, rate_bits, salt_seed, cap_height, capture_role)
+                });
+            } else {
+                idle_checked = Some(false);
             }
-            clear_rep_map_cache();
-            OOM_RETRIES.fetch_add(1, Ordering::Relaxed);
-            result = range("gpu:device", || {
-                run(held.lane(), out.set.as_mut().expect("claimed"), &mut kept, pre_canon, lease_ptr, &input, cols, lg_n, rate_bits, salt_seed, cap_height, capture_role)
-            });
         }
     }
-    // 3. Device work is complete (the lane's streams synchronised); the set is ours alone.
-    drop(held);
 
     match result {
         Ok((leaves_flat_len, digests_len, cap_len, exec_s, device, dev_digests, coeffs_deferred)) => {
+            // 3. Device work is complete (the lane's streams synchronised); release the lane cleanly
+            // before rebuilding on the CPU.
+            held.release();
             // 4. Rebuild outside the GPU lock; the set returns to the pool when `out` drops.
             let rebuild = Instant::now();
             let leased = lease.is_some();
@@ -2126,38 +2479,51 @@ fn commit_input<F: RichField, H: Hasher<F>>(
             REBUILD_NS.fetch_add((rebuild_s * 1e9) as u64, Ordering::Relaxed);
             Ok((tree, coeffs))
         }
-        Err(e) if e.contains("out of memory") && confirm_device_idle_after_error() => {
-            // Still no room after dropping the caches: this commitment uses the CPU; the GPU stays
-            // on for the next ones.
-            unsafe { ffi::cudaGetLastError() };
-            drop(out);
-            drop(lease);
-            OOM_FALLBACKS.fetch_add(1, Ordering::Relaxed);
-            log::warn!("plonky2 GPU commitment: out of device memory, this commitment on the CPU: {e}");
-            Err("gpu_oom")
-        }
         Err(e) => {
-            // The failed run may have left an async download in flight into `out` / `lease`.
-            // Return them only once the device confirms all work is done; otherwise quarantine
-            // (leak) them so no later commitment can reuse memory the DMA may still write.
-            if confirm_device_idle_after_error() {
+            // Keep `held` locked/held while confirming device idle!
+            let idle = idle_checked.unwrap_or_else(confirm_device_idle_after_error);
+            if e.contains("out of memory") && idle {
+                // Still no room after dropping the caches: release the lane and buffers cleanly
+                // and run this commitment on the CPU; the GPU stays on for the next ones.
+                unsafe { ffi::cudaGetLastError() };
+                held.release();
+                drop(out);
+                drop(lease);
+                drop(kept);
+                OOM_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                log::warn!("plonky2 GPU commitment: out of device memory, this commitment on the CPU: {e}");
+                return Err("gpu_oom");
+            }
+            if idle {
+                fail_backend(b);
+                held.release();
                 drop(out);
                 drop(lease);
                 drop(kept);
             } else {
+                // Sync failed: do not return the lane or output/lease/kept buffers to any pool.
                 mark_proof_sync_failed();
                 QUARANTINED.fetch_add(1, Ordering::Relaxed);
-                log::error!("plonky2 GPU: could not confirm device idle after an error; quarantining its buffers");
-                core::mem::forget(out);
+                log::error!("plonky2 GPU: could not confirm device idle after an error; quarantining lane and buffers");
+                FAILED.store(true, Ordering::SeqCst);
+                b.pool.close();
+                held.quarantine();
+                EXTRA_LANES.close();
+                out.quarantine();
                 core::mem::forget(lease);
                 core::mem::forget(kept);
             }
-            FAILED.store(true, Ordering::Relaxed);
             GPU_ERRORS.fetch_add(1, Ordering::Relaxed);
             log::error!("plonky2 GPU commitment failed, falling back to CPU for the rest of the process: {e}");
             Err("gpu_error")
         }
     }
+}
+
+fn fail_backend(b: &Backend) {
+    FAILED.store(true, Ordering::SeqCst);
+    b.pool.close();
+    EXTRA_LANES.close();
 }
 
 fn confirm_device_idle_after_error() -> bool {
@@ -2812,17 +3178,17 @@ impl Drop for StreamGuard {
     }
 }
 
-/// NVTX range for the rest of the enclosing scope.
-struct NvtxScope(bool);
+/// NVTX range for the rest of the enclosing scope (`!Send + !Sync`).
+struct NvtxScope(bool, core::marker::PhantomData<*const ()>);
 
 impl NvtxScope {
     fn new(name: &'static str) -> Self {
         if !nvtx_enabled() {
-            return Self(false);
+            return Self(false, core::marker::PhantomData);
         }
         let c = std::ffi::CString::new(name).unwrap();
         unsafe { plonky2_nvtx_push(c.as_ptr()) };
-        Self(true)
+        Self(true, core::marker::PhantomData)
     }
 }
 
@@ -3471,32 +3837,43 @@ mod layout_tests {
 
 #[cfg(test)]
 mod pool_tests {
-    use std::sync::mpsc;
+    use std::sync::{mpsc, Arc, Mutex as StdMutex};
     use std::time::Duration;
 
     use super::*;
 
     fn pool(n: usize) -> &'static Pool {
-        Box::leak(Box::new(Pool {
-            size: n,
-            free: Mutex::new((0..n).map(|_| OutputSet { leaves: Pinned::empty(), digests: Pinned::empty(), input: Pinned::empty() }).collect()),
-            returned: Condvar::new(),
-        }))
+        Box::leak(Box::new(Pool::new(n)))
     }
 
     fn free(p: &Pool) -> usize {
-        p.free.lock().unwrap().len()
+        p.state.lock().unwrap().free.len()
+    }
+
+    fn extra_free(p: &ExtraLanePool) -> usize {
+        p.state.lock().unwrap().free.len()
+    }
+
+    fn isolated_lane_env() -> (&'static Mutex<State>, &'static ExtraLanePool, &'static AtomicBool) {
+        let main_state = Box::leak(Box::new(Mutex::new(State {
+            lane: Lane::empty(),
+            retired: false,
+            q: quotient::QuotientBufs::new(),
+        })));
+        let extra = Box::leak(Box::new(ExtraLanePool::new()));
+        let failed = Box::leak(Box::new(AtomicBool::new(false)));
+        (main_state, extra, failed)
     }
 
     #[test]
     fn capacity_is_bounded_and_waiter_is_woken_on_return() {
         let p = pool(2);
-        let a = p.acquire();
-        let b = p.acquire();
+        let a = p.acquire().expect("first acquire");
+        let b = p.acquire().expect("second acquire");
         assert_eq!(free(p), 0);
         let (tx, rx) = mpsc::channel();
         let t = std::thread::spawn(move || {
-            let _c = p.acquire();
+            let _c = p.acquire().expect("third acquire");
             tx.send(()).unwrap();
         });
         // The third claimer must wait while both sets are out.
@@ -3513,14 +3890,14 @@ mod pool_tests {
         let p = pool(1);
         let (tx, rx) = mpsc::channel();
         let holder = std::thread::spawn(move || {
-            let _g = p.acquire();
+            let _g = p.acquire().expect("holder acquire");
             tx.send(()).unwrap();
             std::thread::sleep(Duration::from_millis(100));
             panic!("simulated rebuild panic");
         });
         rx.recv().unwrap();
         let waiter = std::thread::spawn(move || {
-            let _g = p.acquire();
+            let _g = p.acquire().expect("waiter acquire");
         });
         assert!(holder.join().is_err(), "holder panicked");
         waiter.join().expect("waiter got the set after the panic");
@@ -3531,13 +3908,232 @@ mod pool_tests {
     fn returning_a_set_does_not_need_the_gpu_lock() {
         let p = pool(1);
         let gpu_lock: &'static Mutex<()> = Box::leak(Box::new(Mutex::new(())));
-        let g = p.acquire();
+        let g = p.acquire().expect("acquire");
         let held = gpu_lock.lock().unwrap();
         // Return the set from another thread while the "GPU lock" is held here.
         let t = std::thread::spawn(move || drop(g));
         t.join().unwrap();
         drop(held);
         assert_eq!(free(p), 1);
+    }
+
+    #[test]
+    fn pool_close_wakes_waiters_with_none_and_quarantined_set_never_reenters() {
+        let p = pool(1);
+        let guard_a = p.acquire().expect("thread A acquires the only set");
+        assert_eq!(free(p), 0);
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            entered_tx.send(()).unwrap();
+            let res = p.acquire();
+            done_tx.send(res.is_some()).unwrap();
+        });
+
+        entered_rx.recv().unwrap();
+        // Give thread B a moment to block on the condvar inside `Pool::acquire`.
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(done_rx.try_recv().is_err(), "waiter must remain blocked while pool is open and empty");
+
+        // Thread A quarantines its set and closes the pool.
+        p.close();
+        guard_a.quarantine();
+
+        let acquired = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("blocked waiter must wake immediately on close");
+        assert!(!acquired, "woken waiter must receive None after pool close");
+        waiter.join().unwrap();
+
+        assert!(p.acquire().is_none(), "subsequent acquire on closed pool must return None");
+        assert_eq!(free(p), 0, "quarantined set must never be returned to the pool");
+
+        // Also verify normal close (even with idle set in free) always returns None.
+        let p2 = pool(1);
+        let g2 = p2.acquire().unwrap();
+        p2.close();
+        drop(g2);
+        assert_eq!(free(p2), 1);
+        assert!(p2.acquire().is_none(), "closed pool must never yield a set even if free is non-empty");
+    }
+
+    #[test]
+    fn primary_lane_handoff_completes_sync_before_reacquire_or_quarantine() {
+        // 1. Idle confirmed -> release happens only after sync confirmation, then B acquires.
+        let (main_state, extra, failed) = isolated_lane_env();
+        let events: Arc<StdMutex<Vec<&'static str>>> = Arc::new(StdMutex::new(Vec::new()));
+        let held_a = acquire_lane_from(main_state, extra, failed, 2, true).expect("A acquires main");
+        assert!(matches!(held_a, HeldLane::Main { .. }));
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (res_tx, res_rx) = mpsc::channel();
+        let events_b = events.clone();
+        let tb = std::thread::spawn(move || {
+            entered_tx.send(()).unwrap();
+            let got = acquire_lane_from(main_state, extra, failed, 2, true);
+            events_b.lock().unwrap().push("b_acquired");
+            let ok = got.is_some();
+            if let Some(h) = got {
+                h.release();
+            }
+            res_tx.send(ok).unwrap();
+        });
+        entered_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+
+        events.lock().unwrap().push("confirm_start");
+        std::thread::sleep(Duration::from_millis(50));
+        events.lock().unwrap().push("confirm_done");
+        held_a.release();
+
+        assert!(res_rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        tb.join().unwrap();
+        assert_eq!(*events.lock().unwrap(), vec!["confirm_start", "confirm_done", "b_acquired"]);
+
+        // 2. Idle NOT confirmed -> quarantine happens while holding main, B wakes after and gets None.
+        let events2: Arc<StdMutex<Vec<&'static str>>> = Arc::new(StdMutex::new(Vec::new()));
+        let held_a2 = acquire_lane_from(main_state, extra, failed, 2, true).expect("A acquires main again");
+        let (entered_tx2, entered_rx2) = mpsc::channel();
+        let (res_tx2, res_rx2) = mpsc::channel();
+        let events_b2 = events2.clone();
+        let tb2 = std::thread::spawn(move || {
+            entered_tx2.send(()).unwrap();
+            let got = acquire_lane_from(main_state, extra, failed, 2, true);
+            events_b2.lock().unwrap().push("b_returned_after_quarantine");
+            res_tx2.send(got.is_some()).unwrap();
+        });
+        entered_rx2.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+
+        events2.lock().unwrap().push("confirm_start");
+        std::thread::sleep(Duration::from_millis(50));
+        events2.lock().unwrap().push("confirm_done");
+        failed.store(true, Ordering::SeqCst);
+        held_a2.quarantine();
+
+        assert!(!res_rx2.recv_timeout(Duration::from_secs(2)).unwrap(), "quarantined primary lane must never be re-acquired");
+        tb2.join().unwrap();
+        assert_eq!(*events2.lock().unwrap(), vec!["confirm_start", "confirm_done", "b_returned_after_quarantine"]);
+        assert!(acquire_lane_from(main_state, extra, failed, 2, true).is_none());
+    }
+
+    #[test]
+    fn extra_lane_handoff_completes_sync_before_reacquire_and_quarantined_never_reacquired() {
+        let (main_state, extra, failed) = isolated_lane_env();
+        // Hold main lane so small requests must contend on the single extra lane (lanes = 2).
+        let main_guard = main_state.lock().unwrap();
+
+        // 1. Idle confirmed -> extra lane returned after sync confirmation, then B acquires it.
+        let events: Arc<StdMutex<Vec<&'static str>>> = Arc::new(StdMutex::new(Vec::new()));
+        let held_a = acquire_lane_from(main_state, extra, failed, 2, false).expect("A acquires extra");
+        assert!(matches!(held_a, HeldLane::Extra { .. }));
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (res_tx, res_rx) = mpsc::channel();
+        let events_b = events.clone();
+        let tb = std::thread::spawn(move || {
+            entered_tx.send(()).unwrap();
+            let got = acquire_lane_from(main_state, extra, failed, 2, false);
+            events_b.lock().unwrap().push("b_acquired");
+            let is_extra = matches!(got, Some(HeldLane::Extra { .. }));
+            if let Some(h) = got {
+                h.release();
+            }
+            res_tx.send(is_extra).unwrap();
+        });
+        entered_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+
+        events.lock().unwrap().push("confirm_start");
+        std::thread::sleep(Duration::from_millis(50));
+        events.lock().unwrap().push("confirm_done");
+        held_a.release();
+
+        assert!(res_rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        tb.join().unwrap();
+        assert_eq!(*events.lock().unwrap(), vec!["confirm_start", "confirm_done", "b_acquired"]);
+        assert_eq!(extra_free(extra), 1);
+
+        // 2. Idle NOT confirmed -> quarantine does NOT push back to free and does NOT notify available.
+        let held_a2 = acquire_lane_from(main_state, extra, failed, 2, false).expect("A acquires extra");
+        assert!(matches!(held_a2, HeldLane::Extra { .. }));
+        assert_eq!(extra_free(extra), 0);
+
+        let (entered_tx2, entered_rx2) = mpsc::channel();
+        let (res_tx2, res_rx2) = mpsc::channel();
+        let tb2 = std::thread::spawn(move || {
+            entered_tx2.send(()).unwrap();
+            let got = acquire_lane_from(main_state, extra, failed, 2, false);
+            res_tx2.send(got.is_some()).unwrap();
+        });
+        entered_rx2.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+
+        held_a2.quarantine();
+        // Even after quarantining, free queue remains empty and waiter stays blocked (no spurious notify).
+        assert_eq!(extra_free(extra), 0, "quarantined extra lane must never enter free queue");
+        assert!(res_rx2.try_recv().is_err(), "quarantine must not notify extra lane as available");
+
+        // Closing the extra pool wakes the waiter cleanly with None (never re-acquires extra lane).
+        extra.close();
+        assert!(!res_rx2.recv_timeout(Duration::from_secs(2)).unwrap());
+        tb2.join().unwrap();
+        drop(main_guard);
+        assert_eq!(extra_free(extra), 0);
+        assert!(acquire_lane_from(main_state, extra, failed, 2, false).is_none());
+    }
+
+    #[test]
+    fn nested_proof_scope_preserves_outer_capture_state_and_is_not_send() {
+        static_assertions::assert_not_impl_any!(ProofScope: Send, Sync);
+
+        let before_q = QUARANTINED.load(Ordering::Relaxed);
+        let free_before = RESIDENT_POOL.free.lock().unwrap().len();
+        let outer_alive = std::sync::Arc::new(AtomicBool::new(true));
+        let inner_alive = std::sync::Arc::new(AtomicBool::new(true));
+
+        {
+            let _outer = proof_scope();
+            begin_capture(3);
+            assert_eq!(next_capture_role(), Some(0));
+            record_resident_buf(0xABCD_0001, 64, 1, 3, false, ROLE_WIRES);
+            LEAF_VIEWS.with(|v| v.borrow_mut().push(outer_alive.clone()));
+            let outer_flag = current_proof_sync_flag();
+            assert!(!outer_flag.load(Ordering::SeqCst));
+
+            {
+                let _inner = proof_scope();
+                // Inner starts isolated: outer resident buffers are not visible or clobbered.
+                assert!(kept(ROLE_WIRES, 1, 3, false).is_none());
+                begin_capture(2);
+                assert_eq!(next_capture_role(), Some(0));
+                record_resident_buf(0xDEAD_0002, 64, 1, 3, false, ROLE_WIRES);
+                LEAF_VIEWS.with(|v| v.borrow_mut().push(inner_alive.clone()));
+                mark_proof_sync_failed();
+                assert!(current_proof_sync_flag().load(Ordering::SeqCst));
+            }
+
+            // Inner quarantined ONLY its own buffer and cleared ONLY its own leaf view.
+            assert!(!inner_alive.load(Ordering::SeqCst));
+            assert_eq!(QUARANTINED.load(Ordering::Relaxed), before_q + 1);
+            assert_eq!(RESIDENT_POOL.free.lock().unwrap().len(), free_before);
+
+            // Outer resident buffer, leaf view, capture sequence, and sync flag remain intact!
+            assert!(outer_alive.load(Ordering::SeqCst));
+            assert!(!outer_flag.load(Ordering::SeqCst));
+            assert!(!current_proof_sync_flag().load(Ordering::SeqCst));
+            assert_eq!(kept(ROLE_WIRES, 1, 3, false).map(|r| r.ptr), Some(0xABCD_0001));
+            assert_eq!(next_capture_role(), Some(1), "outer COMMIT_SEQ must resume at 1");
+        }
+
+        // Outer dropped cleanly without sync failure: its buffer returns to RESIDENT_POOL.
+        assert!(!outer_alive.load(Ordering::SeqCst));
+        assert_eq!(QUARANTINED.load(Ordering::Relaxed), before_q + 1);
+        assert_eq!(RESIDENT_POOL.free.lock().unwrap().len(), free_before + 1);
+        // Clean up the synthetic sentinel pointer popped back into RESIDENT_POOL so later real
+        // GPU tests cannot pick up 0xABCD_0001!
+        RESIDENT_POOL.free.lock().unwrap().retain(|&(_, p)| p != 0xABCD_0001);
     }
 }
 

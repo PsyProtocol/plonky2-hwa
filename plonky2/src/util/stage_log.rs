@@ -156,10 +156,17 @@ mod imp {
 
     /// `PLONKY2_DETERMINISTIC_RANDOM=1`: `RandomValueGenerator` (unused public-input-gate wires,
     /// ZK blinding rows) uses a fixed function of the target instead of fresh randomness.
-    /// Correctness comparisons only; never for production (it removes the blinding).
+    /// Correctness comparisons only; compiled out of production builds.
+    #[cfg(any(test, feature = "test-deterministic-rng"))]
     pub fn deterministic_random() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| std::env::var("PLONKY2_DETERMINISTIC_RANDOM").ok().as_deref() == Some("1"))
+    }
+
+    #[cfg(not(any(test, feature = "test-deterministic-rng")))]
+    #[inline]
+    pub const fn deterministic_random() -> bool {
+        false
     }
 
     static VERIFY_OK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -199,6 +206,20 @@ mod imp {
     pub fn generators_end(start: Option<Instant>) {
         if let Some(t) = start {
             GENERATORS_SECONDS.with(|c| c.set(Some(t.elapsed().as_secs_f64())));
+        }
+    }
+
+    pub fn commit_end(
+        start: Option<Instant>,
+        backend: &'static str,
+        reason: &'static str,
+        lg_n: usize,
+        rate_bits: usize,
+        cols: usize,
+    ) {
+        if let Some(t) = start {
+            let s = t.elapsed().as_secs_f64();
+            commit_event(backend, reason, lg_n, rate_bits, cols, 0.0, 0.0, s, 0.0, s);
         }
     }
 
@@ -350,6 +371,8 @@ mod imp {
 
 #[cfg(not(feature = "std"))]
 mod imp {
+    use alloc::string::String;
+
     use crate::field::extension::Extendable;
     use crate::hash::hash_types::RichField;
     use crate::plonk::circuit_data::CommonCircuitData;
@@ -361,6 +384,15 @@ mod imp {
         None
     }
     pub fn generators_end(_start: Option<()>) {}
+    pub fn commit_end(
+        _start: Option<()>,
+        _backend: &'static str,
+        _reason: &'static str,
+        _lg_n: usize,
+        _rate_bits: usize,
+        _cols: usize,
+    ) {
+    }
     pub fn timed<R>(f: impl FnOnce() -> R) -> (R, f64) {
         (f(), 0.0)
     }
@@ -378,10 +410,11 @@ mod imp {
     pub fn quotient_reference() -> bool {
         false
     }
-    pub fn deterministic_random() -> bool {
+    #[inline]
+    pub const fn deterministic_random() -> bool {
         false
     }
-    pub fn verify_event(_circuit_digest: u64, _error: Option<std::string::String>, _seconds: f64) {}
+    pub fn verify_event(_circuit_digest: u64, _error: Option<String>, _seconds: f64) {}
     #[inline]
     pub fn acc<R>(_name: &'static str, f: impl FnOnce() -> R) -> R {
         f()

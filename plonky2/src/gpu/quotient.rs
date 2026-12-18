@@ -418,18 +418,18 @@ fn probation() -> u32 {
 
 fn cached_plan<F: RichField + Extendable<D>, const D: usize>(
     common: &CommonCircuitData<F, D>,
-    circuit_digest: u64,
+    key: CircuitCacheKey,
 ) -> Arc<Result<Plan, String>> {
-    static PLANS: OnceLock<Mutex<HashMap<u64, Arc<Result<Plan, String>>>>> = OnceLock::new();
+    static PLANS: OnceLock<Mutex<HashMap<CircuitCacheKey, Arc<Result<Plan, String>>>>> = OnceLock::new();
     let plans = PLANS.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(p) = plans.lock().unwrap_or_else(|e| e.into_inner()).get(&circuit_digest) {
+    if let Some(p) = plans.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return p.clone();
     }
     let p = Arc::new(plan(common));
     if let Err(e) = p.as_ref() {
-        log::info!("plonky2 GPU quotient: circuit {circuit_digest:016x} stays on the CPU: {e}");
+        log::info!("plonky2 GPU quotient: circuit {:016x} stays on the CPU: {e}", key.circuit_digest[0]);
     }
-    plans.lock().unwrap_or_else(|e| e.into_inner()).insert(circuit_digest, p.clone());
+    plans.lock().unwrap_or_else(|e| e.into_inner()).insert(key, p.clone());
     p
 }
 
@@ -459,8 +459,8 @@ pub(crate) fn begin_proof<F: RichField + Extendable<D>, C: GenericConfig<D, F = 
     {
         return;
     }
-    let digest = crate::plonk::config::GenericHashOut::to_vec(&prover_data.circuit_digest)[0].to_canonical_u64();
-    let plan = cached_plan(common, digest);
+    let key = super::circuit_cache_key(common, prover_data);
+    let plan = cached_plan(common, key);
     if matches!(plan.as_ref(), Ok(p) if !p.disabled.load(Ordering::Relaxed)) {
         super::begin_capture(if keep_all() { 3 } else { 2 });
     }
@@ -626,8 +626,8 @@ fn run<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
     {
         return Err("polynomial lengths".into());
     }
-    let digest = crate::plonk::config::GenericHashOut::to_vec(&prover_data.circuit_digest)[0].to_canonical_u64();
-    let plan_ref = cached_plan(common, digest);
+    let key = super::circuit_cache_key(common, prover_data);
+    let plan_ref = cached_plan(common, key);
     let plan = plan_ref.as_ref().as_ref().map_err(|e| e.clone())?;
     if plan.disabled.load(Ordering::Relaxed) {
         return Err("disabled after a mismatch".into());
@@ -720,7 +720,8 @@ fn run<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
     if debug_point.is_none() {
         let kept_lde = |role: u8, c: usize| super::kept(role, c, lg_lde, leaf_order).map(|r| r.ptr as *const u64);
         if let (Some(w), Some(z)) = (kept_lde(super::ROLE_WIRES, cols[1]), kept_lde(super::ROLE_ZS, cols[2])) {
-            if let Some(pin) = ConstPin::get(digest) {
+            let const_key = ConstKey { circuit: key, cols: cs_polys.len() };
+            if let Some(pin) = ConstPin::get(const_key) {
                 let exec = Instant::now();
                 args.cs = pin.ptr;
                 args.wires = w;
@@ -770,7 +771,7 @@ fn run<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
         device_run(
             &mut state.q,
             &mut args,
-            digest,
+            ConstKey { circuit: key, cols: cs_polys.len() },
             cs_polys,
             wires_lde,
             zs_lde,
@@ -861,10 +862,17 @@ fn upload_lde<F: RichField>(
     Ok(())
 }
 
+/// Cache key binding a constants/sigmas LDE to full circuit digest, layout, and column count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ConstKey {
+    circuit: CircuitCacheKey,
+    cols: usize,
+}
+
 /// Per-circuit constants/sigmas LDEs kept on the device (least recently used evicted), at most
 /// `PLONKY2_GPU_CONST_CACHE_BYTES` (default 2 GiB). Only used under the GPU lock.
 struct ConstCache {
-    entries: HashMap<u64, (usize, usize, u64, u32)>, // digest -> (ptr, bytes, last use, pins)
+    entries: HashMap<ConstKey, (usize, usize, u64, u32)>, // key -> (ptr, bytes, last use, pins)
     bytes: usize,
     tick: u64,
 }
@@ -872,27 +880,27 @@ struct ConstCache {
 /// A cached constants LDE held by a quotient running outside the GPU lock: it cannot be evicted
 /// until dropped.
 struct ConstPin {
-    digest: u64,
+    key: ConstKey,
     ptr: *const u64,
 }
 
 impl ConstPin {
-    fn get(digest: u64) -> Option<Self> {
+    fn get(key: ConstKey) -> Option<Self> {
         let mut c = CONST_CACHE.get()?.lock().unwrap_or_else(|e| e.into_inner());
         c.tick += 1;
         let tick = c.tick;
-        let e = c.entries.get_mut(&digest)?;
+        let e = c.entries.get_mut(&key)?;
         e.2 = tick;
         e.3 += 1;
         Q_CONST_HITS.fetch_add(1, Ordering::Relaxed);
-        Some(Self { digest, ptr: e.0 as *const u64 })
+        Some(Self { key, ptr: e.0 as *const u64 })
     }
 }
 
 impl Drop for ConstPin {
     fn drop(&mut self) {
         if let Some(cache) = CONST_CACHE.get() {
-            if let Some(e) = cache.lock().unwrap_or_else(|e| e.into_inner()).entries.get_mut(&self.digest) {
+            if let Some(e) = cache.lock().unwrap_or_else(|e| e.into_inner()).entries.get_mut(&self.key) {
                 e.3 -= 1;
             }
         }
@@ -921,12 +929,12 @@ pub fn reuse_stats() -> (u64, u64, u64) {
     (Q_CONST_HITS.load(Ordering::Relaxed), Q_RESIDENT_USED.load(Ordering::Relaxed), Q_UNLOCKED.load(Ordering::Relaxed))
 }
 
-/// The constants/sigmas LDE of circuit `digest`: cached, or extended now (into the cache when it
+/// The constants/sigmas LDE of circuit `key`: cached, or extended now (into the cache when it
 /// fits, else into `fallback`).
 #[allow(clippy::too_many_arguments)]
 fn constants_lde<F: RichField>(
     q: &mut QuotientBufs,
-    digest: u64,
+    key: ConstKey,
     polys: &[PolynomialCoeffs<F>],
     n: usize,
     big_n: usize,
@@ -938,7 +946,7 @@ fn constants_lde<F: RichField>(
     let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
     c.tick += 1;
     let tick = c.tick;
-    if let Some(e) = c.entries.get_mut(&digest) {
+    if let Some(e) = c.entries.get_mut(&key) {
         e.2 = tick;
         Q_CONST_HITS.fetch_add(1, Ordering::Relaxed);
         return Ok(e.0 as *const u64);
@@ -962,22 +970,23 @@ fn constants_lde<F: RichField>(
         unsafe { ffi::cudaFree(p) };
         return Err(e);
     }
-    c.entries.insert(digest, (p as usize, bytes, tick, 0));
+    c.entries.insert(key, (p as usize, bytes, tick, 0));
     c.bytes += bytes;
     Ok(p as *const u64)
 }
 
-/// Runs `f` with circuit `digest`'s constants/sigmas LDE on the device (layout as `own_lde`): a
+/// Runs `f` with circuit `key`'s constants/sigmas LDE on the device (layout as `own_lde`): a
 /// pinned cache entry, without the GPU lock; otherwise under the lock, extended now if needed (into
 /// the cache, or the quotient's scratch buffer, which the lock keeps ours until `f` returns).
 pub(super) fn with_constants<F: RichField, R>(
-    digest: u64,
+    circuit_key: CircuitCacheKey,
     polys: &[PolynomialCoeffs<F>],
     lg_n: usize,
     rate_bits: usize,
     f: impl FnOnce(*const u64) -> GpuResult<R>,
 ) -> GpuResult<R> {
-    if let Some(pin) = ConstPin::get(digest) {
+    let key = ConstKey { circuit: circuit_key, cols: polys.len() };
+    if let Some(pin) = ConstPin::get(key) {
         let r = f(pin.ptr);
         drop(pin);
         return r;
@@ -985,7 +994,7 @@ pub(super) fn with_constants<F: RichField, R>(
     let b = backend().ok_or("GPU backend unavailable")?;
     let mut state = range("gpu:fri_lock_wait", || b.state.lock().unwrap_or_else(|e| e.into_inner()));
     let n = 1usize << lg_n;
-    let ptr = constants_lde(&mut state.q, digest, polys, n, n << rate_bits, lg_n, rate_bits, &mut |_| {})?;
+    let ptr = constants_lde(&mut state.q, key, polys, n, n << rate_bits, lg_n, rate_bits, &mut |_| {})?;
     f(ptr)
 }
 
@@ -1019,7 +1028,7 @@ pub(super) fn release_device_caches(q: &mut QuotientBufs) {
 fn device_run<F: RichField>(
     q: &mut QuotientBufs,
     args: &mut QuotientArgs,
-    digest: u64,
+    key: ConstKey,
     cs: &[PolynomialCoeffs<F>],
     wires: Lde<F>,
     zs: Lde<F>,
@@ -1039,7 +1048,7 @@ fn device_run<F: RichField>(
         stage_log::detail(name, t.elapsed().as_secs_f64());
         t = Instant::now();
     };
-    args.cs = constants_lde(q, digest, cs, n, big_n, lg_n, rate_bits, &mut lap)?;
+    args.cs = constants_lde(q, key, cs, n, big_n, lg_n, rate_bits, &mut lap)?;
     args.wires = match wires {
         Lde::Device(p) => p,
         Lde::Upload(polys) => {
@@ -1159,6 +1168,18 @@ std::thread_local! {
     /// True when the current proof's quotient chunk coefficients are already resident in VRAM
     /// (`ROLE_QUOTIENT_COEFFS`), skipping D2H + host chunking + H2D.
     static DEVICE_COEFFS: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+pub(super) fn take_tls_state() -> (Option<(Vec<u64>, usize)>, bool) {
+    (
+        COEFFS.with(|c| c.borrow_mut().take()),
+        DEVICE_COEFFS.with(|c| c.replace(false)),
+    )
+}
+
+pub(super) fn restore_tls_state(coeffs: Option<(Vec<u64>, usize)>, device_coeffs: bool) {
+    COEFFS.with(|c| *c.borrow_mut() = coeffs);
+    DEVICE_COEFFS.with(|c| c.set(device_coeffs));
 }
 
 /// Takes the device-resident quotient chunk coefficients `(ptr, cols)` if ready for this proof.
@@ -1352,10 +1373,17 @@ pub(crate) fn diagnose<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>,
         Err(e) => return format!("debug run failed: {e}"),
     };
     let stride = common.gates.iter().map(|g| g.0.num_constraints()).max().unwrap_or(1).max(1);
-    let cs_row = prover_data.constants_sigmas_commitment.get_lde_values(k, 1);
+    let cs_row = match prover_data.constants_sigmas_commitment.try_get_lde_values(k, 1) {
+        Ok(r) => r,
+        Err(e) => return format!("debug run failed reading constants leaf at point {k}: {e}"),
+    };
+    let wire_row = match wires.try_get_lde_values(k, 1) {
+        Ok(r) => r,
+        Err(e) => return format!("debug run failed reading wire leaf at point {k}: {e}"),
+    };
     let prefix = common.selectors_info.num_selectors() + common.num_lookup_selectors;
     let pih = HashOut::<F>::from_partial(public_inputs_hash);
-    let vars = EvaluationVarsBaseBatch::new(1, &cs_row[prefix..common.num_constants], wires.get_lde_values(k, 1), &pih);
+    let vars = EvaluationVarsBaseBatch::new(1, &cs_row[prefix..common.num_constants], wire_row, &pih);
     let mut report = Vec::new();
     for (gi, g) in common.gates.iter().enumerate() {
         let cpu = g.0.eval_unfiltered_base_batch(vars);
@@ -1542,5 +1570,43 @@ mod tests {
         assert_eq!(psy_u32_gate("U32RangeCheckGate { num_input_limbs: 8, _phantom: PhantomData<F> }", 136), Some((kind::U32_RANGE_CHECK, 8, 0, 0)));
         assert_eq!(psy_u32_gate("U32RangeCheckGate { num_input_limbs: 8 }", 135), None);
         assert_eq!(psy_u32_gate("SomeOtherGate { num_ops: 4 }", 136), None);
+    }
+
+    #[test]
+    fn circuit_cache_keys_distinguish_digest_words_and_layout() {
+        let mut builder1 = CircuitBuilder::<GoldilocksField, 2>::new(CircuitConfig::standard_recursion_config());
+        let a = builder1.add_virtual_target();
+        let b = builder1.add_virtual_target();
+        let c = builder1.mul_add(a, b, a);
+        builder1.register_public_input(c);
+        let d1 = builder1.build::<PoseidonGoldilocksConfig>();
+
+        let k1 = super::super::circuit_cache_key(&d1.common, &d1.prover_only);
+        // Same first digest word, different upper digest words -> distinct key.
+        let mut k2 = k1;
+        k2.circuit_digest[1] ^= 1;
+        assert_ne!(k1, k2);
+        // Same full digest, different layout parameters -> distinct key.
+        let mut k3 = k1;
+        k3.degree_bits += 1;
+        assert_ne!(k1, k3);
+        let mut k4 = k1;
+        k4.num_gates += 1;
+        assert_ne!(k1, k4);
+        assert_ne!(
+            ConstKey { circuit: k1, cols: 10 },
+            ConstKey { circuit: k1, cols: 11 }
+        );
+        // Different circuit -> distinct plan cache entry.
+        let mut builder2 = CircuitBuilder::<GoldilocksField, 2>::new(CircuitConfig::standard_recursion_config());
+        let x = builder2.add_virtual_target();
+        let y = builder2.add(x, x);
+        builder2.register_public_input(y);
+        let d2 = builder2.build::<PoseidonGoldilocksConfig>();
+        let k_d2 = super::super::circuit_cache_key(&d2.common, &d2.prover_only);
+        assert_ne!(k1, k_d2);
+        let p1 = cached_plan(&d1.common, k1);
+        let p2 = cached_plan(&d2.common, k_d2);
+        assert!(!Arc::ptr_eq(&p1, &p2), "distinct circuits must not share plan cache entries");
     }
 }

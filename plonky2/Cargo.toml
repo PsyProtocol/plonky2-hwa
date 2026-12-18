@@ -26,6 +26,8 @@ fft-prefetch = ["plonky2_field/fft-prefetch"]
 cuda = ["std"]
 # Lab only: PLONKY2_GPU_FAULT=run_error|rebuild_panic for error-path tests of the CUDA backend.
 gpu-fault-injection = ["cuda"]
+# Test/benchmark only: allows PLONKY2_DETERMINISTIC_RANDOM=1 to bypass fresh ZK randomness.
+test-deterministic-rng = []
 
 [dependencies]
 ahash = { workspace = true }

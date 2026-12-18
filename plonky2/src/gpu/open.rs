@@ -58,7 +58,7 @@ pub(crate) fn openings<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>,
     zs: &PolynomialBatch<F, C, D>,
     quotient: &PolynomialBatch<F, C, D>,
     common: &CommonCircuitData<F, D>,
-    digest: u64,
+    circuit_key: CircuitCacheKey,
 ) -> Option<OpeningSet<F, D>> {
     if !enabled() || OPEN_FAILED.load(Ordering::Relaxed) || FAILED.load(Ordering::Relaxed) {
         return None;
@@ -129,7 +129,7 @@ pub(crate) fn openings<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>,
     args.num_terms = terms.len() as u32;
 
     let result = range("gpu:openings", || {
-        super::quotient::with_constants(digest, &constants_sigmas.polynomials, lg_n, rate_bits, |cs| {
+        super::quotient::with_constants(circuit_key, &constants_sigmas.polynomials, lg_n, rate_bits, |cs| {
             base[0] = cs as usize;
             let cols: Vec<u64> = terms.iter().map(|&(b, c, _)| (base[b] + c * big_n * 8) as u64).collect();
             let pts: Vec<u32> = terms.iter().map(|&(_, _, p)| p).collect();

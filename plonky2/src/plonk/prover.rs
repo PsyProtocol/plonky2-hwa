@@ -456,7 +456,7 @@ where
             &gammas,
             &deltas,
             &alphas,
-        ))
+        ))?
     );
 
     if let Some(l) = stage_log.as_mut() {
@@ -584,7 +584,7 @@ where
                 &partial_products_zs_and_lookup_commitment,
                 &quotient_polys_commitment,
                 common_data,
-                crate::plonk::config::GenericHashOut::to_vec(&prover_data.circuit_digest)[0].to_canonical_u64(),
+                crate::gpu::circuit_cache_key(common_data, prover_data),
             )).flatten() {
                 #[cfg(test)]
                 assert!(
@@ -630,7 +630,7 @@ where
     #[cfg(feature = "cuda")]
     if can_prove_on_gpu {
         crate::gpu::fri::set_context(
-            crate::plonk::config::GenericHashOut::to_vec(&prover_data.circuit_digest)[0].to_canonical_u64(),
+            crate::gpu::circuit_cache_key(common_data, prover_data),
             &fri_openings,
         );
     }
@@ -947,7 +947,7 @@ fn compute_quotient_polys_pre_transpose<
     gammas: &[F],
     deltas: &[F],
     alphas: &[F],
-) -> Vec<Vec<F>> {
+) -> Result<Vec<Vec<F>>> {
     let cpu = || {
         compute_quotient_polys_cpu::<F, C, D>(
             common_data,
@@ -981,16 +981,16 @@ fn compute_quotient_polys_pre_transpose<
                     // With the coefficients from the GPU the commitment needs no values (tests
                     // still return them, to compare the coefficients with the CPU's).
                     if gpu.stash_coeffs() && !cfg!(test) {
-                        return Vec::new();
+                        return Ok(Vec::new());
                     }
-                    return gpu.values();
+                    return Ok(gpu.values());
                 }
                 let values = gpu.values();
-                let expected = cpu();
+                let expected = cpu()?;
                 let Some(k) = (0..expected.len()).find(|&k| values[k] != expected[k]) else {
                     gpu.passed();
                     gpu.stash_coeffs();
-                    return values;
+                    return Ok(values);
                 };
                 quotient::record_mismatch();
                 gpu.failed();
@@ -1009,9 +1009,13 @@ fn compute_quotient_polys_pre_transpose<
                 #[cfg(test)]
                 panic!("GPU quotient differs from the CPU at point {k}: {why}");
                 #[cfg(not(test))]
-                return expected;
+                return Ok(expected);
             }
-            Err(_) => quotient::record_cpu(),
+            Err(_) => {
+                let values = cpu()?;
+                quotient::record_cpu();
+                return Ok(values);
+            }
         }
     }
     cpu()
@@ -1033,7 +1037,13 @@ fn compute_quotient_polys_cpu<
     gammas: &[F],
     deltas: &[F],
     alphas: &[F],
-) -> Vec<Vec<F>> {
+) -> Result<Vec<Vec<F>>> {
+    // Materialize any device-resident leaf matrices onto host fallibly before the parallel row
+    // loops so CPU quotient fallback never triggers a panicking `LeafMatrix::index` device read.
+    prover_data.constants_sigmas_commitment.try_materialize_leaves()?;
+    wires_commitment.try_materialize_leaves()?;
+    zs_partial_products_and_lookup_commitment.try_materialize_leaves()?;
+
     let num_challenges = common_data.config.num_challenges;
     let has_lookup = common_data.num_lookup_polys != 0;
     let quotient_degree_bits = log2_ceil(common_data.quotient_degree_factor);
@@ -1075,7 +1085,7 @@ fn compute_quotient_polys_cpu<
         lut_re_poly_evals.iter().map(|v| v.as_slice()).collect();
 
     // The original per-batch evaluation: one point at a time, needed for circuits with lookups.
-    let reference_batch = |indices_batch: &[usize], xs_batch: &[F]| -> Vec<Vec<F>> {
+    let reference_batch = |indices_batch: &[usize], xs_batch: &[F]| -> Result<Vec<Vec<F>>> {
         let n = xs_batch.len();
         let mut shifted_xs_batch = Vec::with_capacity(n);
         let mut local_zs_batch_vecs = Vec::with_capacity(n);
@@ -1094,12 +1104,12 @@ fn compute_quotient_polys_cpu<
             let i_next = (i + next_step) % lde_size;
             let local_constants_sigmas = prover_data
                 .constants_sigmas_commitment
-                .get_lde_values(i, step);
-            let local_wires = wires_commitment.get_lde_values(i, step);
+                .try_get_lde_values(i, step)?;
+            let local_wires = wires_commitment.try_get_lde_values(i, step)?;
             let local_zs_partial_and_lookup =
-                zs_partial_products_and_lookup_commitment.get_lde_values(i, step);
+                zs_partial_products_and_lookup_commitment.try_get_lde_values(i, step)?;
             let next_zs_partial_and_lookup =
-                zs_partial_products_and_lookup_commitment.get_lde_values(i_next, step);
+                zs_partial_products_and_lookup_commitment.try_get_lde_values(i_next, step)?;
 
             s_sigmas_batch_vecs
                 .push(local_constants_sigmas[common_data.sigmas_range()].to_vec());
@@ -1154,7 +1164,7 @@ fn compute_quotient_polys_cpu<
             public_inputs_hash,
         );
 
-        eval_vanishing_poly_base_batch::<F, D>(
+        Ok(eval_vanishing_poly_base_batch::<F, D>(
             common_data,
             &indices_batch,
             &shifted_xs_batch,
@@ -1171,14 +1181,14 @@ fn compute_quotient_polys_cpu<
             alphas,
             &z_h_on_coset,
             &lut_re_poly_evals_refs,
-        )
+        ))
     };
 
     // Same values as `reference_batch` for circuits without lookups: the LDE rows are gathered
     // straight into column-major batch buffers and the vanishing terms are evaluated
     // `P::WIDTH` points at a time.
     let packed_width = <<F as Packable>::Packing as PackedField>::WIDTH;
-    let packed_batch = |indices_batch: &[usize], xs_batch: &[F]| -> Vec<Vec<F>> {
+    let packed_batch = |indices_batch: &[usize], xs_batch: &[F]| -> Result<Vec<Vec<F>>> {
         let n = xs_batch.len();
         let num_routed_wires = common_data.config.num_routed_wires;
         let num_prods = common_data.num_partial_products;
@@ -1199,10 +1209,11 @@ fn compute_quotient_polys_cpu<
             let i_next = (i + next_step) % lde_size;
             let local_constants_sigmas = prover_data
                 .constants_sigmas_commitment
-                .get_lde_values(i, step);
-            let local_zs_partial = zs_partial_products_and_lookup_commitment.get_lde_values(i, step);
+                .try_get_lde_values(i, step)?;
+            let local_zs_partial =
+                zs_partial_products_and_lookup_commitment.try_get_lde_values(i, step)?;
             let next_zs_partial =
-                zs_partial_products_and_lookup_commitment.get_lde_values(i_next, step);
+                zs_partial_products_and_lookup_commitment.try_get_lde_values(i_next, step)?;
             scatter(
                 &mut local_constants_batch,
                 &local_constants_sigmas[common_data.constants_range()],
@@ -1215,7 +1226,7 @@ fn compute_quotient_polys_cpu<
             );
             scatter(
                 &mut local_wires_batch,
-                wires_commitment.get_lde_values(i, step),
+                wires_commitment.try_get_lde_values(i, step)?,
                 k,
             );
             scatter(&mut local_zs_batch, &local_zs_partial[common_data.zs_range()], k);
@@ -1232,7 +1243,7 @@ fn compute_quotient_polys_cpu<
             &local_wires_batch,
             public_inputs_hash,
         );
-        eval_vanishing_poly_base_batch_packed::<F, <F as Packable>::Packing, D>(
+        Ok(eval_vanishing_poly_base_batch_packed::<F, <F as Packable>::Packing, D>(
             common_data,
             indices_batch,
             &shifted_xs_batch,
@@ -1247,29 +1258,29 @@ fn compute_quotient_polys_cpu<
             gammas,
             alphas,
             &z_h_on_coset,
-        )
+        ))
     };
 
     let use_packed = !has_lookup && !crate::util::stage_log::quotient_reference();
     let points_batches = points.par_chunks(BATCH_SIZE);
-    let quotient_values: Vec<Vec<F>> = points_batches
+    let quotient_batches: Vec<Vec<Vec<F>>> = points_batches
         .enumerate()
-        .flat_map(|(batch_i, xs_batch)| {
+        .map(|(batch_i, xs_batch)| -> Result<Vec<Vec<F>>> {
             let n = xs_batch.len();
             let indices_batch: Vec<usize> =
                 (BATCH_SIZE * batch_i..BATCH_SIZE * batch_i + n).collect();
 
             let mut quotient_values_batch = if use_packed && n % packed_width == 0 {
-                let values = packed_batch(&indices_batch, xs_batch);
+                let values = packed_batch(&indices_batch, xs_batch)?;
                 // Every proof made by the test suite checks the packed path against the original.
                 #[cfg(test)]
                 assert!(
-                    values == reference_batch(&indices_batch, xs_batch),
+                    values == reference_batch(&indices_batch, xs_batch)?,
                     "packed quotient evaluation differs from the reference in batch {batch_i}"
                 );
                 values
             } else {
-                reference_batch(&indices_batch, xs_batch)
+                reference_batch(&indices_batch, xs_batch)?
             };
 
             for (&i, quotient_values) in indices_batch.iter().zip(quotient_values_batch.iter_mut())
@@ -1279,8 +1290,204 @@ fn compute_quotient_polys_cpu<
                     .iter_mut()
                     .for_each(|v| *v *= denominator_inv);
             }
-            quotient_values_batch
+            Ok(quotient_values_batch)
         })
-        .collect();
-    quotient_values
+        .collect::<Result<Vec<_>>>()?;
+    Ok(quotient_batches.into_iter().flatten().collect())
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::field::goldilocks_field::GoldilocksField;
+    use crate::fri::oracle::PolynomialBatch;
+    use crate::hash::leaf_matrix::{DeviceLeaves, LeafMatrix};
+    use crate::hash::merkle_tree::MerkleTree;
+    use crate::iop::challenger::Challenger;
+    use crate::plonk::circuit_builder::CircuitBuilder;
+    use crate::plonk::circuit_data::CircuitConfig;
+    use crate::plonk::config::PoseidonGoldilocksConfig;
+
+    #[test]
+    fn cpu_quotient_fallback_handles_resident_and_failing_device_leaves() {
+        type F = GoldilocksField;
+        type C = PoseidonGoldilocksConfig;
+        const D: usize = 2;
+
+        let mut builder = CircuitBuilder::<F, D>::new(CircuitConfig::standard_recursion_config());
+        let x = builder.add_virtual_target();
+        let y = builder.add_virtual_target();
+        let z = builder.mul_add(x, y, x);
+        builder.register_public_input(z);
+        let data = builder.build::<C>();
+        let common = &data.common;
+        let prover_data = &data.prover_only;
+
+        let mut inputs = PartialWitness::new();
+        inputs.set_target(x, F::from_canonical_u64(7)).unwrap();
+        inputs.set_target(y, F::from_canonical_u64(11)).unwrap();
+        let mut pw = generate_partial_witness(inputs, prover_data, common).unwrap();
+        set_lookup_wires(prover_data, common, &mut pw).unwrap();
+        let public_inputs = pw.get_targets(&prover_data.public_inputs);
+        let public_inputs_hash = <C as GenericConfig<D>>::InnerHasher::hash_no_pad(&public_inputs);
+        let witness = pw.full_witness();
+        let mut timing = TimingTree::default();
+
+        let wires_values: Vec<PolynomialValues<F>> = witness
+            .wire_values
+            .iter()
+            .map(|c| PolynomialValues::new(c.clone()))
+            .collect();
+        let wires_batch = PolynomialBatch::<F, C, D>::from_values(
+            wires_values,
+            common.config.fri_config.rate_bits,
+            false,
+            common.config.fri_config.cap_height,
+            &mut timing,
+            prover_data.fft_root_table.as_ref(),
+        )
+        .unwrap();
+
+        let mut partial_products_and_zs =
+            all_wires_permutation_partial_products(&witness, &[F::from_canonical_u64(3); 2], &[F::from_canonical_u64(5); 2], prover_data, common);
+        let plonk_z_vecs: Vec<_> = partial_products_and_zs
+            .iter_mut()
+            .map(|v| v.pop().unwrap())
+            .collect();
+        let zs_vals = [plonk_z_vecs, partial_products_and_zs.concat()].concat();
+        let zs_batch = PolynomialBatch::<F, C, D>::from_values(
+            zs_vals,
+            common.config.fri_config.rate_bits,
+            false,
+            common.config.fri_config.cap_height,
+            &mut timing,
+            prover_data.fft_root_table.as_ref(),
+        )
+        .unwrap();
+
+        let betas = [F::from_canonical_u64(3); 2];
+        let gammas = [F::from_canonical_u64(5); 2];
+        let deltas = [];
+        let alphas = [F::from_canonical_u64(7), F::from_canonical_u64(13)];
+
+        // 1. Non-resident baseline.
+        let expected = compute_quotient_polys_cpu(
+            common,
+            prover_data,
+            &public_inputs_hash,
+            &wires_batch,
+            &zs_batch,
+            &betas,
+            &gammas,
+            &deltas,
+            &alphas,
+        )
+        .expect("non-resident CPU quotient must succeed");
+
+        // 2. Resident (DeviceLeaves) CPU quotient fallback materializes once via try_all and matches.
+        let to_device_batch = |src: &PolynomialBatch<F, C, D>, all_calls: Arc<AtomicUsize>| {
+            let rows = src.merkle_tree.leaves.len();
+            let width = src.merkle_tree.leaves[0].len();
+            let flat: Vec<F> = src.merkle_tree.leaves.iter().flat_map(|r| r.iter().copied()).collect();
+            PolynomialBatch::<F, C, D> {
+                polynomials: src.polynomials.clone(),
+                merkle_tree: MerkleTree {
+                    leaves: LeafMatrix::from_device(DeviceLeaves::new_fallible(
+                        rows,
+                        width,
+                        Box::new(|_| Err("per-row read must not run after materialize".into())),
+                        Box::new(move || {
+                            all_calls.fetch_add(1, Ordering::SeqCst);
+                            Ok(flat.clone())
+                        }),
+                    )),
+                    digests: src.merkle_tree.digests.clone(),
+                    cap: src.merkle_tree.cap.clone(),
+                    #[cfg(feature = "cuda")]
+                    device_digests: None,
+                },
+                degree_log: src.degree_log,
+                rate_bits: src.rate_bits,
+                blinding: src.blinding,
+            }
+        };
+
+        let w_calls = Arc::new(AtomicUsize::new(0));
+        let z_calls = Arc::new(AtomicUsize::new(0));
+        let dev_wires = to_device_batch(&wires_batch, w_calls.clone());
+        let dev_zs = to_device_batch(&zs_batch, z_calls.clone());
+        let got = compute_quotient_polys_cpu(
+            common,
+            prover_data,
+            &public_inputs_hash,
+            &dev_wires,
+            &dev_zs,
+            &betas,
+            &gammas,
+            &deltas,
+            &alphas,
+        )
+        .expect("resident DeviceLeaves CPU quotient fallback must succeed");
+        assert_eq!(got, expected);
+        assert_eq!(w_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(z_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Failing DeviceLeaves returns Err cleanly (no panic) and also fails try_get_lde_values.
+        let failing_batch = |src: &PolynomialBatch<F, C, D>| {
+            let rows = src.merkle_tree.leaves.len();
+            let width = src.merkle_tree.leaves[0].len();
+            PolynomialBatch::<F, C, D> {
+                polynomials: src.polynomials.clone(),
+                merkle_tree: MerkleTree {
+                    leaves: LeafMatrix::from_device(DeviceLeaves::new_fallible(
+                        rows,
+                        width,
+                        Box::new(|r| Err(format!("injected row fail at {r}"))),
+                        Box::new(|| Err("injected fetch_all fail".into())),
+                    )),
+                    digests: src.merkle_tree.digests.clone(),
+                    cap: src.merkle_tree.cap.clone(),
+                    #[cfg(feature = "cuda")]
+                    device_digests: None,
+                },
+                degree_log: src.degree_log,
+                rate_bits: src.rate_bits,
+                blinding: src.blinding,
+            }
+        };
+        let fail_wires = failing_batch(&wires_batch);
+        assert!(fail_wires.try_get_lde_values(0, 1).is_err());
+        let err = compute_quotient_polys_cpu(
+            common,
+            prover_data,
+            &public_inputs_hash,
+            &fail_wires,
+            &zs_batch,
+            &betas,
+            &gammas,
+            &deltas,
+            &alphas,
+        )
+        .expect_err("device read failure must propagate as Err instead of panicking");
+        assert!(err.to_string().contains("injected fetch_all fail"));
+
+        // 4. Failing FRI final_poly_cpu (e.g., invalid oracle count) propagates Err cleanly without
+        //    counting as a CPU fallback success.
+        let mut challenger = Challenger::<F, <C as GenericConfig<D>>::Hasher>::new();
+        let instance = common.get_fri_instance(<F as Extendable<D>>::Extension::from(F::from_canonical_u64(19)));
+        let fri_err = PolynomialBatch::<F, C, D>::try_prove_openings(
+            &instance,
+            &[&wires_batch],
+            &mut challenger,
+            &common.fri_params,
+            None,
+            None,
+            &mut timing,
+        )
+        .expect_err("invalid oracle layout must fail cleanly");
+        assert!(fri_err.to_string().contains("out of bounds"));
+    }
 }

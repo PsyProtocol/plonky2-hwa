@@ -1,3 +1,5 @@
+#[cfg(all(not(feature = "std"), feature = "ts-rs"))]
+use alloc::string::{String, ToString};
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 use core::fmt;
@@ -13,7 +15,10 @@ use crate::iop::target::Target;
 use crate::plonk::config::GenericHashOut;
 
 /// A prime order field with the features we need to use it as a base field in our argument system.
+#[cfg(feature = "ts-rs")]
 pub trait RichField: PrimeField64 + Poseidon + ts_rs::TS {}
+#[cfg(not(feature = "ts-rs"))]
+pub trait RichField: PrimeField64 + Poseidon {}
 
 impl RichField for GoldilocksField {}
 

@@ -17,8 +17,33 @@ pub(crate) fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var("PLONKY2_GPU_KTIME").ok().as_deref() == Some("1") && super::gpu_available())
 }
 
+struct EventHandle(*mut c_void);
+
+impl EventHandle {
+    fn create() -> GpuResult<Self> {
+        let mut e = core::ptr::null_mut();
+        cuda(unsafe { ffi::cudaEventCreateWithFlags(&mut e, 0) }, "ktime event")?;
+        Ok(Self(e))
+    }
+
+    fn as_ptr(&self) -> *mut c_void {
+        self.0
+    }
+}
+
+impl Drop for EventHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            if unsafe { ffi::cudaEventDestroy(self.0) } != 0 {
+                unsafe { ffi::cudaGetLastError() };
+            }
+            self.0 = core::ptr::null_mut();
+        }
+    }
+}
+
 struct Timer {
-    events: Vec<usize>,
+    events: Vec<EventHandle>,
     names: Vec<&'static str>,
     used: usize,
 }
@@ -32,16 +57,15 @@ static TOTALS: Mutex<BTreeMap<&'static str, (f64, u64)>> = Mutex::new(BTreeMap::
 
 fn record(t: &mut Timer, stream: *mut c_void, name: &'static str) {
     if t.used == t.events.len() {
-        let mut e = core::ptr::null_mut();
-        if unsafe { ffi::cudaEventCreateWithFlags(&mut e, 0) } != 0 {
+        let Ok(ev) = EventHandle::create() else {
             unsafe { ffi::cudaGetLastError() };
             t.used = 0;
             return;
-        }
-        t.events.push(e as usize);
+        };
+        t.events.push(ev);
         t.names.push("");
     }
-    if unsafe { ffi::cudaEventRecord(t.events[t.used] as *mut c_void, stream) } != 0 {
+    if unsafe { ffi::cudaEventRecord(t.events[t.used].as_ptr(), stream) } != 0 {
         unsafe { ffi::cudaGetLastError() };
         t.used = 0;
         return;
@@ -83,7 +107,7 @@ pub(crate) fn collect() {
         let mut totals = TOTALS.lock().unwrap_or_else(|e| e.into_inner());
         for i in 1..t.used {
             let mut ms = 0f32;
-            if unsafe { cudaEventElapsedTime(&mut ms, t.events[i - 1] as *mut c_void, t.events[i] as *mut c_void) } == 0 {
+            if unsafe { cudaEventElapsedTime(&mut ms, t.events[i - 1].as_ptr(), t.events[i].as_ptr()) } == 0 {
                 let e = totals.entry(t.names[i]).or_insert((0.0, 0));
                 e.0 += ms as f64;
                 e.1 += 1;
@@ -105,4 +129,30 @@ pub(crate) fn summary() -> String {
 
 extern "C" {
     fn cudaEventElapsedTime(ms: *mut f32, start: *mut c_void, end: *mut c_void) -> i32;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thread_exit_drops_ktime_events() {
+        if !enabled() {
+            return;
+        }
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    start(core::ptr::null_mut());
+                    lap(core::ptr::null_mut(), "test.lap");
+                    assert_eq!(unsafe { ffi::cudaStreamSynchronize(core::ptr::null_mut()) }, 0);
+                    collect();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("ktime worker panicked");
+        }
+        assert_eq!(unsafe { ffi::cudaGetLastError() }, 0);
+    }
 }

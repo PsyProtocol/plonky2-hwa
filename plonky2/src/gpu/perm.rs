@@ -81,19 +81,27 @@ fn sigma_budget() -> usize {
     })
 }
 
+/// Cache key binding device sigmas to full circuit digest, layout, and sigma dimensions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct SigmaKey {
+    circuit: CircuitCacheKey,
+    n: usize,
+    num_routed: usize,
+}
+
 /// Each circuit's sigmas ([n][num_routed], canonical) on the device, never evicted; at most
 /// `PLONKY2_GPU_SIGMA_CACHE_BYTES` (default 512 MiB), beyond which circuits stay on the CPU.
 struct SigmaCache {
-    entries: HashMap<u64, usize>,
+    entries: HashMap<SigmaKey, usize>,
     bytes: usize,
 }
 
 static SIGMAS: Mutex<Option<SigmaCache>> = Mutex::new(None);
 
-fn sigmas_on_device<F: RichField>(digest: u64, sigmas: &[Vec<F>], num_routed: usize) -> GpuResult<Option<*const u64>> {
+fn sigmas_on_device<F: RichField>(key: SigmaKey, sigmas: &[Vec<F>], num_routed: usize) -> GpuResult<Option<*const u64>> {
     let mut guard = SIGMAS.lock().unwrap_or_else(|e| e.into_inner());
     let cache = guard.get_or_insert_with(|| SigmaCache { entries: HashMap::new(), bytes: 0 });
-    if let Some(&p) = cache.entries.get(&digest) {
+    if let Some(&p) = cache.entries.get(&key) {
         return Ok(Some(p as *const u64));
     }
     let bytes = sigmas.len() * num_routed * 8;
@@ -117,7 +125,7 @@ fn sigmas_on_device<F: RichField>(digest: u64, sigmas: &[Vec<F>], num_routed: us
         unsafe { ffi::cudaFree(p) };
         return Err(e);
     }
-    cache.entries.insert(digest, p as usize);
+    cache.entries.insert(key, p as usize);
     cache.bytes += bytes;
     Ok(Some(p as *const u64))
 }
@@ -158,9 +166,13 @@ pub(crate) fn partial_products<F: RichField + Extendable<D>, C: GenericConfig<D,
         return None;
     }
     let lg_n = n.trailing_zeros() as usize;
-    let digest = crate::plonk::config::GenericHashOut::to_vec(&prover_data.circuit_digest)[0].to_canonical_u64();
+    let key = SigmaKey {
+        circuit: super::circuit_cache_key(common, prover_data),
+        n,
+        num_routed,
+    };
     let result = range("gpu:partial_products", || -> GpuResult<Option<Vec<u64>>> {
-        let Some(sigmas) = sigmas_on_device(digest, &prover_data.sigmas, num_routed)? else {
+        let Some(sigmas) = sigmas_on_device(key, &prover_data.sigmas, num_routed)? else {
             return Ok(None);
         };
         let wires_dev = kept(ROLE_WIRE_VALUES, common.config.num_wires, lg_n, false).map(|r| r.ptr as *const u64);
@@ -243,9 +255,13 @@ pub(crate) fn partial_products_to_device<F: RichField + Extendable<D>, C: Generi
     let wires_dev = kept(ROLE_WIRE_VALUES, common.config.num_wires, lg_n, false)?.ptr as *const u64;
     let out_cols = 2 + 2 * num_prods;
     let out_bytes = out_cols * n * 8;
-    let digest = crate::plonk::config::GenericHashOut::to_vec(&prover_data.circuit_digest)[0].to_canonical_u64();
+    let key = SigmaKey {
+        circuit: super::circuit_cache_key(common, prover_data),
+        n,
+        num_routed,
+    };
     let result = range("gpu:partial_products_dev", || -> GpuResult<Option<(usize, usize)>> {
-        let Some(sigmas) = sigmas_on_device(digest, &prover_data.sigmas, num_routed)? else {
+        let Some(sigmas) = sigmas_on_device(key, &prover_data.sigmas, num_routed)? else {
             return Ok(None);
         };
         let Some(out_ptr) = RESIDENT_POOL.take(out_bytes) else {
@@ -470,5 +486,41 @@ impl PpCtx {
         stream_guard.disarm();
         super::ktime::collect();
         Ok(stream_guard.take(out_slot).expect("tracked output"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plonk::circuit_builder::CircuitBuilder;
+    use crate::plonk::circuit_data::CircuitConfig;
+    use crate::plonk::config::PoseidonGoldilocksConfig;
+
+    #[test]
+    fn sigma_cache_key_binds_full_digest_and_layout() {
+        let mut b = CircuitBuilder::<GoldilocksField, 2>::new(CircuitConfig::standard_recursion_config());
+        let x = b.add_virtual_target();
+        let y = b.add_virtual_target();
+        let z = b.add(x, y);
+        b.register_public_input(z);
+        let d = b.build::<PoseidonGoldilocksConfig>();
+
+        let c = super::super::circuit_cache_key(&d.common, &d.prover_only);
+        let base = SigmaKey {
+            circuit: c,
+            n: d.prover_only.sigmas.len(),
+            num_routed: d.common.config.num_routed_wires,
+        };
+        let mut diff_word2 = base;
+        diff_word2.circuit.circuit_digest[2] ^= 0x55;
+        assert_ne!(base, diff_word2);
+
+        let mut diff_degree = base;
+        diff_degree.n *= 2;
+        assert_ne!(base, diff_degree);
+
+        let mut diff_routed = base;
+        diff_routed.num_routed += 1;
+        assert_ne!(base, diff_routed);
     }
 }

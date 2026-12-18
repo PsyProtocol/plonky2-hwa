@@ -13,7 +13,7 @@
 //! This is useful to allow even small devices to verify plonky2 proofs.
 
 #[cfg(not(feature = "std"))]
-use alloc::{collections::BTreeMap, vec, vec::Vec};
+use alloc::{collections::BTreeMap, string::ToString, vec, vec::Vec};
 use core::ops::{Range, RangeFrom};
 #[cfg(feature = "std")]
 use std::collections::BTreeMap;
@@ -194,14 +194,19 @@ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
             &mut TimingTree::default(),
         )?;
         if crate::util::stage_log::verify_after_prove() {
-            let (ok, seconds) = crate::util::stage_log::timed(|| self.verify(proof.clone()));
-            crate::util::stage_log::verify_event(
-                crate::plonk::config::GenericHashOut::to_vec(&self.prover_only.circuit_digest)[0].to_canonical_u64(),
-                ok.as_ref().err().map(|e| e.to_string()),
-                seconds,
-            );
+            self.verify_after_prove_check(&proof)?;
         }
         Ok(proof)
+    }
+
+    pub(crate) fn verify_after_prove_check(&self, proof: &ProofWithPublicInputs<F, C, D>) -> Result<()> {
+        let (ok, seconds) = crate::util::stage_log::timed(|| self.verify(proof.clone()));
+        crate::util::stage_log::verify_event(
+            crate::plonk::config::GenericHashOut::to_vec(&self.prover_only.circuit_digest)[0].to_canonical_u64(),
+            ok.as_ref().err().map(|e| e.to_string()),
+            seconds,
+        );
+        ok
     }
 
     pub fn verify(&self, proof_with_pis: ProofWithPublicInputs<F, C, D>) -> Result<()> {
@@ -755,4 +760,59 @@ pub struct VerifierCircuitTarget {
     /// A digest of the "circuit" (i.e. the instance, minus public inputs), which can be used to
     /// seed Fiat-Shamir.
     pub circuit_digest: HashOutTarget,
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use crate::field::goldilocks_field::GoldilocksField;
+    use crate::field::types::Field;
+    use crate::iop::witness::{PartialWitness, WitnessWrite};
+    use crate::plonk::circuit_builder::CircuitBuilder;
+    use crate::plonk::circuit_data::CircuitConfig;
+    use crate::plonk::config::PoseidonGoldilocksConfig;
+    use crate::util::stage_log::verify_counts;
+
+    #[test]
+    fn verify_after_prove_propagates_verification_error() {
+        type F = GoldilocksField;
+        type C = PoseidonGoldilocksConfig;
+        const D: usize = 2;
+
+        let mut builder = CircuitBuilder::<F, D>::new(CircuitConfig::standard_recursion_config());
+        let x = builder.add_virtual_target();
+        let y = builder.add_virtual_target();
+        let sum = builder.add(x, y);
+        builder.register_public_input(sum);
+        let mut data = builder.build::<C>();
+
+        let mut pw = PartialWitness::new();
+        pw.set_target(x, F::from_canonical_u64(3)).unwrap();
+        pw.set_target(y, F::from_canonical_u64(5)).unwrap();
+        let mut proof = data.prove(pw).unwrap();
+
+        let (ok_before, fail_before) = verify_counts();
+        data.verify_after_prove_check(&proof)
+            .expect("valid proof passes verify_after_prove_check");
+        let (ok_mid, fail_mid) = verify_counts();
+        assert_eq!(ok_mid, ok_before + 1);
+        assert_eq!(fail_mid, fail_before);
+
+        // Corrupt a public input so verification fails, and ensure verify_after_prove_check returns Err.
+        proof.public_inputs[0] += F::ONE;
+        let err = data
+            .verify_after_prove_check(&proof)
+            .expect_err("corrupted proof must fail verify_after_prove_check");
+        let _ = err;
+        let (ok_after, fail_after) = verify_counts();
+        assert_eq!(ok_after, ok_mid);
+        assert_eq!(fail_after, fail_mid + 1);
+
+        // Also ensure mismatched verifier digest propagates Err.
+        data.verifier_only.circuit_digest.elements[0] += F::ONE;
+        let err2 = data
+            .verify_after_prove_check(&proof)
+            .expect_err("mismatched verifier digest must fail verify_after_prove_check");
+        let _ = err2;
+        assert_eq!(verify_counts().1, fail_after + 1);
+    }
 }

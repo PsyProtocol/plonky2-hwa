@@ -133,7 +133,7 @@ impl<F> DeviceLeaves<F> {
         }
     }
 
-    fn try_all(&self) -> Result<&[F], String> {
+    pub(crate) fn try_all(&self) -> Result<&[F], String> {
         if let Some(all) = self.all.get() {
             return Ok(all);
         }
@@ -269,6 +269,16 @@ impl<F> LeafMatrix<F> {
     #[cfg(feature = "std")]
     pub const fn is_device(&self) -> bool {
         matches!(self, Self::Device(_))
+    }
+
+    /// Materializes device-resident leaves onto the host so subsequent row accesses cannot fail.
+    pub(crate) fn try_materialize(&self) -> anyhow::Result<()> {
+        #[cfg(feature = "std")]
+        if let Self::Device(d) = self {
+            d.try_all()
+                .map_err(|e| anyhow::anyhow!("device leaves materialization failed: {e}"))?;
+        }
+        Ok(())
     }
 
     pub fn is_empty(&self) -> bool {

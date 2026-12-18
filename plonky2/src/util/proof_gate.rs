@@ -45,8 +45,8 @@ mod imp {
         WAITED.with(|w| w.replace(0.0))
     }
 
-    /// Holds a slot of its gate until dropped.
-    pub struct LargeProofSlot(Option<&'static Gate>);
+    /// Holds a slot of its gate until dropped (`!Send + !Sync`: must drop on the acquiring thread).
+    pub struct LargeProofSlot(Option<&'static Gate>, core::marker::PhantomData<*const ()>);
 
     impl core::fmt::Debug for LargeProofSlot {
         fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -72,7 +72,7 @@ mod imp {
 
     fn acquire_with(gate: &'static Gate, n: usize, min_bits: usize, degree_bits: usize) -> (LargeProofSlot, f64) {
         if n == 0 || degree_bits < min_bits || HELD.with(|h| h.get()) {
-            return (LargeProofSlot(None), 0.0);
+            return (LargeProofSlot(None, core::marker::PhantomData), 0.0);
         }
         let start = Instant::now();
         let mut in_use = gate.in_use.lock().unwrap_or_else(|e| e.into_inner());
@@ -84,7 +84,7 @@ mod imp {
         HELD.with(|h| h.set(true));
         let waited = start.elapsed().as_secs_f64();
         WAITED.with(|w| w.set(waited));
-        (LargeProofSlot(Some(gate)), waited)
+        (LargeProofSlot(Some(gate), core::marker::PhantomData), waited)
     }
 
     #[cfg(test)]
@@ -132,6 +132,11 @@ mod imp {
             }
             assert_eq!(peak.load(Ordering::SeqCst), 3);
         }
+
+        #[test]
+        fn large_proof_slot_is_not_send_or_sync() {
+            static_assertions::assert_not_impl_any!(LargeProofSlot: Send, Sync);
+        }
     }
 }
 
@@ -141,11 +146,11 @@ pub use imp::{acquire, take_wait, LargeProofSlot};
 /// Without `std` there is no limit.
 #[cfg(not(feature = "std"))]
 #[derive(Debug)]
-pub struct LargeProofSlot;
+pub struct LargeProofSlot(core::marker::PhantomData<*const ()>);
 
 #[cfg(not(feature = "std"))]
 pub fn acquire(_degree_bits: usize) -> (LargeProofSlot, f64) {
-    (LargeProofSlot, 0.0)
+    (LargeProofSlot(core::marker::PhantomData), 0.0)
 }
 
 #[cfg(not(feature = "std"))]
