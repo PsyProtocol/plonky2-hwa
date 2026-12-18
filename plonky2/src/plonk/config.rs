@@ -46,6 +46,18 @@ pub trait GenericHashOut<F: RichField>:
 pub trait Hasher<F: RichField>:
     'static + Sized + Copy + Debug + Eq + PartialEq + Send + Sync
 {
+    /// Tagged outer transcript over canonical little-endian 32-byte scalars.
+    /// Existing BN254 hashers inherit the forwarding implementation.
+    const USE_SCALAR_TRANSCRIPT: bool = Self::USE_BN254_TRANSCRIPT;
+
+    fn scalar_transcript_round(
+        state: &mut [[u8; 32]; 4],
+        inputs: &[[u8; 32]],
+        tag: u64,
+    ) -> [F; 3] {
+        Self::bn254_transcript_round(state, inputs, tag)
+    }
+
     /// Select the BN254 Poseidon v1 transcript for non-recursive outer proofs.
     const USE_BN254_TRANSCRIPT: bool = false;
     fn bn254_transcript_round(

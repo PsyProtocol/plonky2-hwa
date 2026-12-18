@@ -41,7 +41,7 @@ impl ts_rs::TS for Secp256K1Base {
         "[bigint, bigint, bigint, bigint]".to_string()
     }
     fn decl() -> String {
-        "export type Secp256K1Base = [bigint, bigint, bigint, [bigint];".to_string()
+        "export type Secp256K1Base = [bigint, bigint, bigint, bigint];".to_string()
     }
     fn decl_concrete() -> String {
         Self::decl()
