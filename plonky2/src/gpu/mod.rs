@@ -473,19 +473,169 @@ extern "C" {
     fn libc_free(p: *mut c_void);
 }
 
-/// Lab-only fault injection (feature `gpu-fault-injection`): `PLONKY2_GPU_FAULT=run_error` makes
-/// the device phase fail after an output set was claimed; `rebuild_panic` panics during the
-/// rebuild outside the GPU lock. `PLONKY2_GPU_FAULT_COUNT` (default 1) limits how many times.
+/// Lab-only fault injection (feature `gpu-fault-injection`): `PLONKY2_GPU_FAULT` selects
+/// `run_error`, `d2h_inflight_error`, `d2h_inflight_sync_fail`, or `rebuild_panic`.
+/// `PLONKY2_GPU_FAULT_COUNT` (default 1) limits how many times `inject()` fires.
+#[cfg(feature = "gpu-fault-injection")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FaultInjectionStats {
+    pub run_error_hits: u64,
+    pub d2h_inflight_error_hits: u64,
+    pub d2h_inflight_sync_fail_hits: u64,
+    pub sync_fail_confirm_hits: u64,
+    pub rebuild_panic_hits: u64,
+    pub pool_wait_hits: u64,
+    pub quarantined_output_sets: u64,
+    pub quarantined_lanes: u64,
+    pub resident_pool_free: u64,
+    pub extra_lanes_free: u64,
+    pub main_lane_retired: bool,
+    pub pool_closed: bool,
+    pub extra_lanes_closed: bool,
+    pub backend_failed: bool,
+}
+
+#[cfg(feature = "gpu-fault-injection")]
+mod fault_injection {
+    use super::*;
+
+    pub static RUN_ERROR_HITS: AtomicU64 = AtomicU64::new(0);
+    pub static D2H_INFLIGHT_ERROR_HITS: AtomicU64 = AtomicU64::new(0);
+    pub static D2H_INFLIGHT_SYNC_FAIL_HITS: AtomicU64 = AtomicU64::new(0);
+    pub static SYNC_FAIL_CONFIRM_HITS: AtomicU64 = AtomicU64::new(0);
+    pub static REBUILD_PANIC_HITS: AtomicU64 = AtomicU64::new(0);
+    pub static POOL_WAIT_HITS: AtomicU64 = AtomicU64::new(0);
+    pub static QUARANTINED_OUTPUT_SETS: AtomicU64 = AtomicU64::new(0);
+    pub static QUARANTINED_LANES: AtomicU64 = AtomicU64::new(0);
+
+    static RENDEZVOUS_LOCK: Mutex<bool> = Mutex::new(false);
+    static RENDEZVOUS_CV: Condvar = Condvar::new();
+    static FAULT_ARMED: OnceLock<AtomicBool> = OnceLock::new();
+
+    pub fn is_armed() -> bool {
+        FAULT_ARMED
+            .get_or_init(|| {
+                let defer = std::env::var("PLONKY2_GPU_FAULT_DEFER_ARM").ok().as_deref() == Some("1");
+                AtomicBool::new(!defer)
+            })
+            .load(Ordering::SeqCst)
+    }
+
+    pub fn arm() {
+        FAULT_ARMED
+            .get_or_init(|| AtomicBool::new(true))
+            .store(true, Ordering::SeqCst);
+    }
+
+    pub fn record_hit(kind: &str) {
+        match kind {
+            "run_error" => {
+                RUN_ERROR_HITS.fetch_add(1, Ordering::SeqCst);
+            }
+            "d2h_inflight_error" => {
+                D2H_INFLIGHT_ERROR_HITS.fetch_add(1, Ordering::SeqCst);
+            }
+            "d2h_inflight_sync_fail" => {
+                D2H_INFLIGHT_SYNC_FAIL_HITS.fetch_add(1, Ordering::SeqCst);
+            }
+            "rebuild_panic" => {
+                REBUILD_PANIC_HITS.fetch_add(1, Ordering::SeqCst);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn notify_pool_waiter_entered() {
+        let _g = RENDEZVOUS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        POOL_WAIT_HITS.fetch_add(1, Ordering::SeqCst);
+        RENDEZVOUS_CV.notify_all();
+    }
+
+    pub fn arm_and_wait_for_pool_waiter() {
+        let mut armed = RENDEZVOUS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        *armed = true;
+        RENDEZVOUS_CV.notify_all();
+        if std::env::var("PLONKY2_GPU_FAULT_WAIT_WAITER").ok().as_deref() != Some("1") {
+            return;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while POOL_WAIT_HITS.load(Ordering::SeqCst) == 0 {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            if rem.is_zero() {
+                panic!("timed out waiting for concurrent Pool::acquire waiter before injecting fault");
+            }
+            let (next, _) = RENDEZVOUS_CV.wait_timeout(armed, rem).unwrap_or_else(|e| e.into_inner());
+            armed = next;
+        }
+    }
+
+    pub fn wait_until_d2h_armed() {
+        let mut armed = RENDEZVOUS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !*armed {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for holder thread to reach d2h_inflight fault point");
+            let (next, _) = RENDEZVOUS_CV.wait_timeout(armed, rem).unwrap_or_else(|e| e.into_inner());
+            armed = next;
+        }
+    }
+}
+
+/// Snapshot of fault-injection branch hits and pool/lane quarantine state (lab only).
+#[cfg(feature = "gpu-fault-injection")]
+pub fn fault_injection_stats() -> FaultInjectionStats {
+    let backend = BACKEND.get().and_then(|b| b.as_ref());
+    let main_lane_retired = backend.is_some_and(|b| b.state.lock().unwrap_or_else(|e| e.into_inner()).retired);
+    let pool_closed = backend.is_some_and(|b| b.pool.state.lock().unwrap_or_else(|e| e.into_inner()).closed);
+    let (extra_lanes_free, extra_lanes_closed) = {
+        let extra = EXTRA_LANES.state.lock().unwrap_or_else(|e| e.into_inner());
+        (extra.free.len() as u64, extra.closed)
+    };
+    let resident_pool_free = RESIDENT_POOL.free.lock().unwrap_or_else(|e| e.into_inner()).len() as u64;
+    FaultInjectionStats {
+        run_error_hits: fault_injection::RUN_ERROR_HITS.load(Ordering::SeqCst),
+        d2h_inflight_error_hits: fault_injection::D2H_INFLIGHT_ERROR_HITS.load(Ordering::SeqCst),
+        d2h_inflight_sync_fail_hits: fault_injection::D2H_INFLIGHT_SYNC_FAIL_HITS.load(Ordering::SeqCst),
+        sync_fail_confirm_hits: fault_injection::SYNC_FAIL_CONFIRM_HITS.load(Ordering::SeqCst),
+        rebuild_panic_hits: fault_injection::REBUILD_PANIC_HITS.load(Ordering::SeqCst),
+        pool_wait_hits: fault_injection::POOL_WAIT_HITS.load(Ordering::SeqCst),
+        quarantined_output_sets: fault_injection::QUARANTINED_OUTPUT_SETS.load(Ordering::SeqCst),
+        quarantined_lanes: fault_injection::QUARANTINED_LANES.load(Ordering::SeqCst),
+        resident_pool_free,
+        extra_lanes_free,
+        main_lane_retired,
+        pool_closed,
+        extra_lanes_closed,
+        backend_failed: FAILED.load(Ordering::SeqCst),
+    }
+}
+
+/// Arms deferred fault injection after preprocessing/circuit setup completes (lab only).
+#[cfg(feature = "gpu-fault-injection")]
+pub fn arm_fault_injection() {
+    fault_injection::arm();
+}
+
+/// Blocks until the holder thread reaches the in-flight D2H fault injection point (lab only).
+#[cfg(feature = "gpu-fault-injection")]
+pub fn wait_for_d2h_inflight_fault_armed() {
+    fault_injection::wait_until_d2h_armed();
+}
+
 #[cfg(feature = "gpu-fault-injection")]
 fn inject(kind: &str) -> bool {
     static LEFT: OnceLock<std::sync::atomic::AtomicI64> = OnceLock::new();
-    if std::env::var("PLONKY2_GPU_FAULT").ok().as_deref() != Some(kind) {
+    if !fault_injection::is_armed() || std::env::var("PLONKY2_GPU_FAULT").ok().as_deref() != Some(kind) {
         return false;
     }
     let left = LEFT.get_or_init(|| {
         std::sync::atomic::AtomicI64::new(std::env::var("PLONKY2_GPU_FAULT_COUNT").ok().and_then(|v| v.parse().ok()).unwrap_or(1))
     });
-    left.fetch_sub(1, Ordering::SeqCst) > 0
+    let hit = left.fetch_sub(1, Ordering::SeqCst) > 0;
+    if hit {
+        fault_injection::record_hit(kind);
+    }
+    hit
 }
 
 fn sync(what: &str) -> GpuResult<()> {
@@ -749,11 +899,15 @@ impl HeldLane {
                     g.retired = true;
                     let old = core::mem::replace(&mut g.lane, Lane::empty());
                     core::mem::forget(old);
+                    #[cfg(feature = "gpu-fault-injection")]
+                    fault_injection::QUARANTINED_LANES.fetch_add(1, Ordering::SeqCst);
                 }
             }
             Self::Extra { lane, .. } => {
                 if let Some(l) = lane.take() {
                     core::mem::forget(l);
+                    #[cfg(feature = "gpu-fault-injection")]
+                    fault_injection::QUARANTINED_LANES.fetch_add(1, Ordering::SeqCst);
                 }
             }
         }
@@ -772,6 +926,8 @@ impl Drop for HeldLane {
                         mark_proof_sync_failed();
                         FAILED.store(true, Ordering::SeqCst);
                         QUARANTINED.fetch_add(1, Ordering::Relaxed);
+                        #[cfg(feature = "gpu-fault-injection")]
+                        fault_injection::QUARANTINED_LANES.fetch_add(1, Ordering::SeqCst);
                         log::error!("plonky2 GPU: main lane dropped without sync confirmation; retiring lane");
                     }
                 }
@@ -792,6 +948,8 @@ impl Drop for HeldLane {
                         mark_proof_sync_failed();
                         FAILED.store(true, Ordering::SeqCst);
                         QUARANTINED.fetch_add(1, Ordering::Relaxed);
+                        #[cfg(feature = "gpu-fault-injection")]
+                        fault_injection::QUARANTINED_LANES.fetch_add(1, Ordering::SeqCst);
                         log::error!("plonky2 GPU: extra lane dropped without sync confirmation; quarantining lane");
                         core::mem::forget(l);
                     }
@@ -991,6 +1149,8 @@ impl Pool {
             if let Some(set) = state.free.pop() {
                 return Some(OutputGuard { set: Some(set), pool: self });
             }
+            #[cfg(feature = "gpu-fault-injection")]
+            fault_injection::notify_pool_waiter_entered();
             state = self.returned.wait(state).unwrap_or_else(|e| e.into_inner());
         }
     }
@@ -1009,6 +1169,8 @@ impl OutputGuard {
     fn quarantine(mut self) {
         if let Some(set) = self.set.take() {
             core::mem::forget(set);
+            #[cfg(feature = "gpu-fault-injection")]
+            fault_injection::QUARANTINED_OUTPUT_SETS.fetch_add(1, Ordering::SeqCst);
         }
     }
 }
@@ -2528,7 +2690,10 @@ fn fail_backend(b: &Backend) {
 
 fn confirm_device_idle_after_error() -> bool {
     #[cfg(feature = "gpu-fault-injection")]
-    if std::env::var("PLONKY2_GPU_FAULT").ok().as_deref() == Some("d2h_inflight_sync_fail") {
+    if fault_injection::is_armed()
+        && std::env::var("PLONKY2_GPU_FAULT").ok().as_deref() == Some("d2h_inflight_sync_fail")
+    {
+        fault_injection::SYNC_FAIL_CONFIRM_HITS.fetch_add(1, Ordering::SeqCst);
         return false;
     }
     unsafe { ffi::cudaDeviceSynchronize() == 0 }
@@ -2861,6 +3026,7 @@ fn run<F: RichField>(
         // Lab: fail while the async download is submitted but not yet confirmed complete.
         #[cfg(feature = "gpu-fault-injection")]
         if inject("d2h_inflight_error") || inject("d2h_inflight_sync_fail") {
+            fault_injection::arm_and_wait_for_pool_waiter();
             return Err("injected failure with the leaf download in flight".into());
         }
     }

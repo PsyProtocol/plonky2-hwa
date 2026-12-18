@@ -130,7 +130,12 @@ fn resolve_gpu_mode_for_parent() -> Option<String> {
     }
 }
 
-fn run_isolated_gpu_child(child_fn: &str, mode: &str) {
+fn run_isolated_gpu_child_with_env(
+    child_fn: &str,
+    mode: &str,
+    extra_env: &[(&str, &str)],
+    remove_env: &[&str],
+) -> String {
     let exe = std::env::current_exe().expect("current test executable");
     let mut cmd = Command::new(&exe);
     cmd.env("PLONKY2_GPU_PIPELINE_CHILD", child_fn)
@@ -141,6 +146,12 @@ fn run_isolated_gpu_child(child_fn: &str, mode: &str) {
         && std::env::var("PLONKY2_GPU_MIN_LDE_ROWS").unwrap_or_default().is_empty()
     {
         cmd.env("PLONKY2_GPU_MIN_LDE_ROWS", "32768");
+    }
+    for key in remove_env {
+        cmd.env_remove(key);
+    }
+    for &(k, v) in extra_env {
+        cmd.env(k, v);
     }
     let out = cmd
         .arg("--exact")
@@ -153,11 +164,17 @@ fn run_isolated_gpu_child(child_fn: &str, mode: &str) {
         .unwrap_or_else(|e| panic!("failed to spawn isolated GPU test child {child_fn}: {e}"));
     let _ = std::io::stdout().write_all(&out.stdout);
     let _ = std::io::stderr().write_all(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(
-        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+        out.status.success() && stdout.contains("1 passed"),
         "isolated GPU test {child_fn} failed (status={:?})",
         out.status
     );
+    stdout
+}
+
+fn run_isolated_gpu_child(child_fn: &str, mode: &str) {
+    let _ = run_isolated_gpu_child_with_env(child_fn, mode, &[], &[]);
 }
 
 #[test]
@@ -427,4 +444,368 @@ fn cuda_feature_no_device_falls_back_to_cpu() {
             String::from_utf8_lossy(&out.stdout)
         );
     }
+}
+
+#[cfg(feature = "gpu-fault-injection")]
+#[test]
+fn fault_injection_run_error_falls_back_to_cpu_and_verifies() {
+    let Some(mode) = resolve_gpu_mode_for_parent() else {
+        eprintln!("skipping GPU fault-injection test (run_error): no GPU visible and PSY_REQUIRE_GPU!=1");
+        return;
+    };
+    let stdout = run_isolated_gpu_child_with_env(
+        "fault_injection_run_error_child",
+        &mode,
+        &[
+            ("PLONKY2_GPU_FAULT", "run_error"),
+            ("PLONKY2_GPU_FAULT_COUNT", "1"),
+            ("PLONKY2_GPU_FAULT_DEFER_ARM", "1"),
+        ],
+        &["PLONKY2_GPU_FAULT_WAIT_WAITER"],
+    );
+    assert!(stdout.contains("[FAULT_HIT] kind=run_error "), "missing [FAULT_HIT] line in child stdout");
+}
+
+#[cfg(feature = "gpu-fault-injection")]
+#[test]
+fn fault_injection_run_error_child() {
+    if std::env::var("PLONKY2_GPU_PIPELINE_CHILD").ok().as_deref() != Some("fault_injection_run_error_child") {
+        return;
+    }
+
+    let (data, inputs) = build_poseidon_circuit(false, 80);
+    let before = plonky2::gpu::stats();
+    plonky2::gpu::arm_fault_injection();
+
+    let mut pw1 = PartialWitness::new();
+    for (i, &t) in inputs.iter().enumerate() {
+        pw1.set_target(t, F::from_canonical_u64(10 + i as u64)).unwrap();
+    }
+    let proof1 = data.prove(pw1).expect("CPU fallback proof after run_error failed");
+    data.verify(proof1).expect("CPU fallback verification after run_error failed");
+
+    let fi1 = plonky2::gpu::fault_injection_stats();
+    let after1 = plonky2::gpu::stats();
+    assert!(fi1.run_error_hits > 0, "run_error injection point was not hit during prove");
+    assert_eq!(fi1.run_error_hits, 1, "expected exactly 1 run_error hit");
+    assert!(fi1.backend_failed, "GPU backend must transition to failed after run_error");
+    assert!(fi1.pool_closed, "output pool must be closed after run_error");
+    assert!(fi1.extra_lanes_closed, "extra lane pool must be closed after run_error");
+    assert_eq!(after1.gpu_errors, 1, "expected 1 recorded GPU error");
+    assert_eq!(after1.quarantined, 0, "idle was confirmed after run_error, so no quarantine expected");
+    assert_eq!(
+        after1.gpu_commits, before.gpu_commits,
+        "injected run_error must prevent GPU commitment completion during prove"
+    );
+    assert!(after1.cpu_commits > before.cpu_commits, "CPU fallback commitments must execute after run_error");
+    assert_eq!(after1.pool_free, after1.pool_size, "output buffer set must return cleanly when idle is confirmed");
+
+    let mut pw2 = PartialWitness::new();
+    for (i, &t) in inputs.iter().enumerate() {
+        pw2.set_target(t, F::from_canonical_u64(200 + i as u64)).unwrap();
+    }
+    let proof2 = data.prove(pw2).expect("subsequent CPU proof failed");
+    data.verify(proof2).expect("subsequent CPU proof verification failed");
+
+    let fi2 = plonky2::gpu::fault_injection_stats();
+    let after2 = plonky2::gpu::stats();
+    assert_eq!(after2.gpu_commits, before.gpu_commits, "disabled GPU backend must remain on CPU");
+    assert!(after2.cpu_commits > after1.cpu_commits, "subsequent proof must commit on CPU");
+    assert_eq!(fi2.run_error_hits, fi1.run_error_hits, "run_error must not re-fire once backend failed");
+
+    println!(
+        "[FAULT_HIT] kind=run_error hits={} gpu_errors={} quarantined={} prove_gpu_commits={} cpu_commits={} backend_failed={} pool_closed={} pool_free={}/{} cpu_verify=ok subsequent_cpu_verify=ok",
+        fi2.run_error_hits,
+        after2.gpu_errors,
+        after2.quarantined,
+        after2.gpu_commits - before.gpu_commits,
+        after2.cpu_commits - before.cpu_commits,
+        fi2.backend_failed,
+        fi2.pool_closed,
+        after2.pool_free,
+        after2.pool_size,
+    );
+}
+
+#[cfg(feature = "gpu-fault-injection")]
+#[test]
+fn fault_injection_d2h_inflight_sync_fail_unblocks_waiter_and_quarantines() {
+    let Some(mode) = resolve_gpu_mode_for_parent() else {
+        eprintln!("skipping GPU fault-injection test (d2h_inflight_sync_fail): no GPU visible and PSY_REQUIRE_GPU!=1");
+        return;
+    };
+    let stdout = run_isolated_gpu_child_with_env(
+        "fault_injection_d2h_inflight_sync_fail_child",
+        &mode,
+        &[
+            ("PLONKY2_GPU", "full"),
+            ("PLONKY2_GPU_OVERLAP_D2H", "1"),
+            ("PLONKY2_GPU_DEVICE_LEAVES", "0"),
+            ("PLONKY2_GPU_OUTPUT_BUFFERS", "1"),
+            ("PLONKY2_GPU_FAULT", "d2h_inflight_sync_fail"),
+            ("PLONKY2_GPU_FAULT_COUNT", "1"),
+            ("PLONKY2_GPU_FAULT_DEFER_ARM", "1"),
+            ("PLONKY2_GPU_FAULT_WAIT_WAITER", "1"),
+        ],
+        &["PLONKY2_GPU_MERKLE", "PLONKY2_GPU_LDE", "PLONKY2_GPU_LEAF_LEASE"],
+    );
+    assert!(
+        stdout.contains("[FAULT_HIT] kind=d2h_inflight_sync_fail "),
+        "missing [FAULT_HIT] line in child stdout"
+    );
+}
+
+#[cfg(feature = "gpu-fault-injection")]
+#[test]
+fn fault_injection_d2h_inflight_sync_fail_child() {
+    if std::env::var("PLONKY2_GPU_PIPELINE_CHILD").ok().as_deref() != Some("fault_injection_d2h_inflight_sync_fail_child") {
+        return;
+    }
+
+    let (data, inputs) = build_poseidon_circuit(false, 80);
+    let data = Arc::new(data);
+    let before = plonky2::gpu::stats();
+    assert_eq!(before.pool_size, 1, "single output set required for deterministic contention");
+    assert_eq!(before.pool_free, 1, "pool must have 1 free set before prove");
+    plonky2::gpu::arm_fault_injection();
+
+    let (res_tx, res_rx) = std::sync::mpsc::channel();
+    let data_waiter = Arc::clone(&data);
+    let inputs_waiter = inputs.clone();
+    let waiter = thread::spawn(move || {
+        plonky2::gpu::wait_for_d2h_inflight_fault_armed();
+        let t_wait = std::time::Instant::now();
+        let mut pw_b = PartialWitness::new();
+        for (i, &t) in inputs_waiter.iter().enumerate() {
+            pw_b.set_target(t, F::from_canonical_u64(300 + i as u64)).unwrap();
+        }
+        let proof_b = data_waiter.prove(pw_b).expect("waiter CPU fallback proof failed");
+        data_waiter.verify(proof_b).expect("waiter CPU fallback verification failed");
+        res_tx.send(t_wait.elapsed().as_millis() as u64).unwrap();
+    });
+
+    let mut pw_a = PartialWitness::new();
+    for (i, &t) in inputs.iter().enumerate() {
+        pw_a.set_target(t, F::from_canonical_u64(100 + i as u64)).unwrap();
+    }
+    let proof_a = data.prove(pw_a).expect("holder CPU fallback proof failed");
+    data.verify(proof_a).expect("holder CPU fallback verification failed");
+
+    let waiter_elapsed_ms = res_rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("concurrent Pool::acquire waiter must unblock and finish boundedly");
+    waiter.join().expect("waiter thread panicked");
+
+    let fi1 = plonky2::gpu::fault_injection_stats();
+    let after1 = plonky2::gpu::stats();
+    assert!(fi1.d2h_inflight_sync_fail_hits > 0, "d2h_inflight_sync_fail injection point in run() was not hit");
+    assert!(fi1.sync_fail_confirm_hits > 0, "confirm_device_idle_after_error() sync fail branch was not hit");
+    assert!(fi1.pool_wait_hits > 0, "concurrent waiter never blocked in Pool::acquire");
+    assert!(after1.quarantined > 0, "expected quarantined resources after sync failure");
+    assert!(fi1.quarantined_output_sets > 0, "expected failed output buffer set to be quarantined");
+    assert!(fi1.quarantined_lanes > 0, "expected failed lane to be quarantined");
+    assert_eq!(after1.pool_size, 1, "single output set required for deterministic contention");
+    assert_eq!(after1.pool_free, 0, "quarantined output set must never be returned to free pool");
+    assert_eq!(fi1.extra_lanes_free, 0, "quarantined extra lane must never enter free queue");
+    assert!(fi1.pool_closed, "output pool must be closed after sync fail");
+    assert!(fi1.extra_lanes_closed, "extra lane pool must be closed after sync fail");
+    assert!(fi1.backend_failed, "GPU backend must be marked failed after sync fail");
+    assert_eq!(after1.gpu_commits, before.gpu_commits);
+    assert!(after1.cpu_commits > before.cpu_commits);
+    assert!(after1.gpu_errors >= 1);
+
+    let mut pw_c = PartialWitness::new();
+    for (i, &t) in inputs.iter().enumerate() {
+        pw_c.set_target(t, F::from_canonical_u64(500 + i as u64)).unwrap();
+    }
+    let proof_c = data.prove(pw_c).expect("subsequent CPU fallback proof failed");
+    data.verify(proof_c).expect("subsequent CPU fallback verification failed");
+
+    let fi2 = plonky2::gpu::fault_injection_stats();
+    let after2 = plonky2::gpu::stats();
+    assert_eq!(after2.pool_free, 0, "quarantined output set must remain excluded from pool");
+    assert_eq!(after2.gpu_commits, before.gpu_commits);
+    assert!(after2.cpu_commits > after1.cpu_commits);
+    assert!(fi2.pool_closed);
+
+    println!(
+        "[FAULT_HIT] kind=d2h_inflight_sync_fail hits={} sync_fail_confirm_hits={} pool_wait_hits={} quarantined={} quarantined_output_sets={} quarantined_lanes={} pool_closed={} extra_lanes_closed={} pool_free={}/{} waiter_elapsed_ms={} prove_gpu_commits={} cpu_commits={} cpu_verify=ok waiter_verify=ok subsequent_cpu_verify=ok",
+        fi2.d2h_inflight_sync_fail_hits,
+        fi2.sync_fail_confirm_hits,
+        fi2.pool_wait_hits,
+        after2.quarantined,
+        fi2.quarantined_output_sets,
+        fi2.quarantined_lanes,
+        fi2.pool_closed,
+        fi2.extra_lanes_closed,
+        after2.pool_free,
+        after2.pool_size,
+        waiter_elapsed_ms,
+        after2.gpu_commits - before.gpu_commits,
+        after2.cpu_commits - before.cpu_commits,
+    );
+}
+
+#[cfg(feature = "gpu-fault-injection")]
+#[test]
+fn fault_injection_rebuild_panic_host_path_unwinds_cleanly() {
+    let Some(mode) = resolve_gpu_mode_for_parent() else {
+        eprintln!("skipping GPU fault-injection test (rebuild_panic host): no GPU visible and PSY_REQUIRE_GPU!=1");
+        return;
+    };
+    let stdout = run_isolated_gpu_child_with_env(
+        "fault_injection_rebuild_panic_host_child",
+        &mode,
+        &[
+            ("PLONKY2_GPU", "full"),
+            ("PLONKY2_GPU_DEVICE_LEAVES", "0"),
+            ("PLONKY2_GPU_LEAF_LEASE", "1"),
+            ("PLONKY2_GPU_FAULT", "rebuild_panic"),
+            ("PLONKY2_GPU_FAULT_COUNT", "1"),
+            ("PLONKY2_GPU_FAULT_DEFER_ARM", "1"),
+        ],
+        &["PLONKY2_GPU_MERKLE", "PLONKY2_GPU_LDE", "PLONKY2_GPU_FAULT_WAIT_WAITER"],
+    );
+    assert!(stdout.contains("[FAULT_HIT] kind=rebuild_panic_host "), "missing [FAULT_HIT] line in child stdout");
+}
+
+#[cfg(feature = "gpu-fault-injection")]
+#[test]
+fn fault_injection_rebuild_panic_host_child() {
+    if std::env::var("PLONKY2_GPU_PIPELINE_CHILD").ok().as_deref() != Some("fault_injection_rebuild_panic_host_child") {
+        return;
+    }
+
+    let (data, inputs) = build_poseidon_circuit(false, 80);
+    let data = Arc::new(data);
+    let before = plonky2::gpu::stats();
+    plonky2::gpu::arm_fault_injection();
+
+    let mut pw1 = PartialWitness::new();
+    for (i, &t) in inputs.iter().enumerate() {
+        pw1.set_target(t, F::from_canonical_u64(42 + i as u64)).unwrap();
+    }
+    let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| data.prove(pw1)));
+    assert!(panic_res.is_err(), "host rebuild path must panic on rebuild_panic injection");
+
+    let fi_unwind = plonky2::gpu::fault_injection_stats();
+    let st_unwind = plonky2::gpu::stats();
+    assert!(fi_unwind.rebuild_panic_hits > 0, "host rebuild_panic injection point was not hit");
+    assert_eq!(fi_unwind.rebuild_panic_hits, 1, "expected exactly 1 host rebuild_panic hit");
+    assert_eq!(st_unwind.gpu_commits, before.gpu_commits, "panicked commitment must not count as completed");
+    assert!(st_unwind.pool_size > 0 && st_unwind.pool_free == st_unwind.pool_size, "OutputGuard must return output set on panic unwind");
+    assert!(st_unwind.leases_granted > 0, "host rebuild test must exercise leaf lease cleanup");
+    assert_eq!(st_unwind.leased_bytes, 0, "leaf lease must be returned to leaf pool on panic unwind");
+    assert_eq!(st_unwind.quarantined, 0, "host rebuild_panic after lane release must not quarantine");
+    assert_eq!(st_unwind.gpu_errors, 0, "host rebuild_panic must not mark backend failed");
+    assert!(!fi_unwind.backend_failed && !fi_unwind.pool_closed && !fi_unwind.extra_lanes_closed && !fi_unwind.main_lane_retired);
+    assert!(fi_unwind.resident_pool_free > 0, "ProofScope unwind must return resident buffers to RESIDENT_POOL");
+
+    // Same-thread and cross-thread recovery proofs must succeed on GPU without poisoned/deadlocked locks.
+    let mut pw2 = PartialWitness::new();
+    for (i, &t) in inputs.iter().enumerate() {
+        pw2.set_target(t, F::from_canonical_u64(400 + i as u64)).unwrap();
+    }
+    let proof2 = data.prove(pw2).expect("same-thread GPU proof after rebuild_panic unwind failed");
+    data.verify(proof2).expect("same-thread GPU verification after rebuild_panic unwind failed");
+
+    let data_worker = Arc::clone(&data);
+    let inputs_worker = inputs.clone();
+    thread::spawn(move || {
+        let mut pw3 = PartialWitness::new();
+        for (i, &t) in inputs_worker.iter().enumerate() {
+            pw3.set_target(t, F::from_canonical_u64(500 + i as u64)).unwrap();
+        }
+        let proof3 = data_worker.prove(pw3).expect("worker GPU proof after rebuild_panic unwind failed");
+        data_worker.verify(proof3).expect("worker GPU verification after rebuild_panic unwind failed");
+    })
+    .join()
+    .expect("recovery worker thread panicked");
+
+    let fi_after = plonky2::gpu::fault_injection_stats();
+    let after = plonky2::gpu::stats();
+    assert_eq!(fi_after.rebuild_panic_hits, 1);
+    assert!(after.gpu_commits >= before.gpu_commits + 6, "expected subsequent proofs after unwind to run on GPU");
+    assert_eq!(after.gpu_errors, 0);
+    assert_eq!(after.quarantined, 0);
+    assert_eq!(after.pool_free, after.pool_size);
+    assert_eq!(after.leased_bytes, 0);
+
+    println!(
+        "[FAULT_HIT] kind=rebuild_panic_host hits={} unwind_caught=true post_unwind_pool_free={}/{} post_unwind_leased_bytes={} post_unwind_resident_pool_free={} post_unwind_quarantined={} recovery_gpu_commits={} final_pool_free={}/{} recovery_verify=ok",
+        fi_unwind.rebuild_panic_hits,
+        st_unwind.pool_free,
+        st_unwind.pool_size,
+        st_unwind.leased_bytes,
+        fi_unwind.resident_pool_free,
+        st_unwind.quarantined,
+        after.gpu_commits - before.gpu_commits,
+        after.pool_free,
+        after.pool_size,
+    );
+}
+
+#[cfg(feature = "gpu-fault-injection")]
+#[test]
+fn fault_injection_rebuild_panic_device_leaf_negative_control() {
+    let Some(mode) = resolve_gpu_mode_for_parent() else {
+        eprintln!("skipping GPU fault-injection test (rebuild_panic device-leaf): no GPU visible and PSY_REQUIRE_GPU!=1");
+        return;
+    };
+    let stdout = run_isolated_gpu_child_with_env(
+        "fault_injection_rebuild_panic_device_leaf_child",
+        &mode,
+        &[
+            ("PLONKY2_GPU", "full"),
+            ("PLONKY2_GPU_DEVICE_LEAVES", "1"),
+            ("PLONKY2_GPU_FAULT", "rebuild_panic"),
+            ("PLONKY2_GPU_FAULT_COUNT", "1"),
+            ("PLONKY2_GPU_FAULT_DEFER_ARM", "1"),
+        ],
+        &["PLONKY2_GPU_MERKLE", "PLONKY2_GPU_LDE", "PLONKY2_GPU_LEAF_LEASE", "PLONKY2_GPU_FAULT_WAIT_WAITER"],
+    );
+    assert!(
+        stdout.contains("[FAULT_HIT] kind=rebuild_panic_device_leaf_neg_ctrl "),
+        "missing [FAULT_HIT] line in child stdout"
+    );
+}
+
+#[cfg(feature = "gpu-fault-injection")]
+#[test]
+fn fault_injection_rebuild_panic_device_leaf_child() {
+    if std::env::var("PLONKY2_GPU_PIPELINE_CHILD").ok().as_deref() != Some("fault_injection_rebuild_panic_device_leaf_child") {
+        return;
+    }
+
+    let (data, inputs) = build_poseidon_circuit(false, 80);
+    let before = plonky2::gpu::stats();
+    assert_eq!(before.device_leaf_commits, 0);
+    plonky2::gpu::arm_fault_injection();
+
+    let mut pw = PartialWitness::new();
+    for (i, &t) in inputs.iter().enumerate() {
+        pw.set_target(t, F::from_canonical_u64(77 + i as u64)).unwrap();
+    }
+    let proof = data.prove(pw).expect("device-leaf path must return early before host rebuild_panic");
+    data.verify(proof).expect("device-leaf proof verification failed");
+
+    let fi = plonky2::gpu::fault_injection_stats();
+    let after = plonky2::gpu::stats();
+    assert_eq!(fi.rebuild_panic_hits, 0, "device-leaf fast path must NOT reach host rebuild_panic");
+    assert!(after.device_leaf_commits >= before.device_leaf_commits + 3, "expected device-resident leaf commitments");
+    assert!(after.gpu_commits >= before.gpu_commits + 3, "expected GPU commitments on device-leaf path");
+    assert_eq!(after.gpu_errors, 0);
+    assert_eq!(after.quarantined, 0);
+    assert_eq!(after.pool_free, after.pool_size);
+
+    println!(
+        "[FAULT_HIT] kind=rebuild_panic_device_leaf_neg_ctrl hits={} device_leaf_commits={} gpu_commits={} gpu_errors={} quarantined={} pool_free={}/{} verify=ok",
+        fi.rebuild_panic_hits,
+        after.device_leaf_commits - before.device_leaf_commits,
+        after.gpu_commits - before.gpu_commits,
+        after.gpu_errors,
+        after.quarantined,
+        after.pool_free,
+        after.pool_size,
+    );
 }
