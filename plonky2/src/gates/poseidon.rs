@@ -14,6 +14,7 @@ use crate::field::packable::Packable;
 use crate::field::packed::PackedField;
 use crate::field::types::Field;
 use crate::gates::gate::Gate;
+use crate::gates::merkle_poseidon::{CHILDREN, DIGEST};
 use crate::gates::packed_util::PackedEvaluableBase;
 use crate::gates::poseidon_mds::PoseidonMdsGate;
 use crate::gates::util::StridedConstraintConsumer;
@@ -32,6 +33,14 @@ use crate::plonk::vars::{
     EvaluationVarsBasePacked,
 };
 use crate::util::serialization::{Buffer, IoResult, Read, Write};
+
+pub(super) const POSEIDON_CONSTRAINTS: usize = SPONGE_WIDTH * (poseidon::N_FULL_ROUNDS_TOTAL - 1)
+    + poseidon::N_PARTIAL_ROUNDS
+    + SPONGE_WIDTH
+    + 1
+    + 4;
+// Each constraint corresponds to one wire beyond the permutation inputs.
+pub(super) const POSEIDON_WIRES: usize = SPONGE_WIDTH + POSEIDON_CONSTRAINTS;
 
 /// Evaluates a full Poseidon permutation with 12 state elements.
 ///
@@ -105,26 +114,63 @@ impl<F: RichField + Extendable<D>, const D: usize> PoseidonGate<F, D> {
     const fn end() -> usize {
         Self::START_FULL_1 + SPONGE_WIDTH * poseidon::HALF_N_FULL_ROUNDS
     }
-}
 
-impl<F: RichField + Extendable<D>, const D: usize> Gate<F, D> for PoseidonGate<F, D> {
-    fn id(&self) -> String {
-        format!("{self:?}<WIDTH={SPONGE_WIDTH}>")
+    // Paired Merkle rows reuse the unfiltered Poseidon residuals. Keep
+    // full vectors on the selected backend and use scalar MDS for tails.
+    #[cfg_attr(all(feature = "runtime-simd", target_arch = "x86_64", not(feature = "cuda")), inline(always))]
+    fn eval_batch<P: PackedField<Scalar = F>>(&self, vars_base: EvaluationVarsBaseBatch<F>) -> Vec<F> {
+        let batch_size = vars_base.len();
+        let width = P::WIDTH;
+        let mut res = vec![F::ZERO; batch_size * self.num_constraints()];
+        let packed_rows = if width > 1 {
+            let (vars_packed_iter, _) = vars_base.pack::<P>();
+            let packed_rows = width * vars_packed_iter.len();
+            for (i, vars_packed) in vars_packed_iter.enumerate() {
+                self.eval_unfiltered_base_packed(
+                    vars_packed,
+                    StridedConstraintConsumer::new(&mut res, batch_size, width * i),
+                );
+            }
+            packed_rows
+        } else {
+            0
+        };
+        for i in packed_rows..batch_size {
+            self.eval_unfiltered_base_one(
+                vars_base.view(i),
+                StridedConstraintConsumer::new(&mut res, batch_size, i),
+            );
+        }
+        res
     }
 
-    fn serialize(
-        &self,
-        _dst: &mut Vec<u8>,
-        _common_data: &CommonCircuitData<F, D>,
-    ) -> IoResult<()> {
-        Ok(())
+    /// Re-evaluate only the input-dependent part of a Merkle compression.
+    /// After the first MDS, both gates read the same S-box input wires.
+    pub(super) fn merkle_input_constraints(vars: EvaluationVarsBase<F>) -> [F; 5 + SPONGE_WIDTH] {
+        let w = vars.local_wires;
+        let swap = w[Self::WIRE_SWAP];
+        let mut constraints = [F::ZERO; 5 + SPONGE_WIDTH];
+        constraints[0] = swap * swap.sub_one();
+        let mut state = [F::ZERO; SPONGE_WIDTH];
+        for i in 0..4 {
+            let lhs = w[CHILDREN.start + i];
+            let rhs = w[CHILDREN.start + 4 + i];
+            let delta = w[Self::wire_delta(i)];
+            constraints[1 + i] = swap * (rhs - lhs) - delta;
+            state[i] = lhs + delta;
+            state[4 + i] = rhs - delta;
+        }
+        F::constant_layer(&mut state, 0);
+        F::sbox_layer(&mut state);
+        state = F::mds_layer(&state);
+        F::constant_layer(&mut state, 1);
+        for i in 0..SPONGE_WIDTH {
+            constraints[5 + i] = state[i] - w[Self::wire_full_sbox_0(1, i)];
+        }
+        constraints
     }
 
-    fn deserialize(_src: &mut Buffer, _common_data: &CommonCircuitData<F, D>) -> IoResult<Self> {
-        Ok(PoseidonGate::new())
-    }
-
-    fn eval_unfiltered(&self, vars: EvaluationVars<F, D>) -> Vec<F::Extension> {
+    pub(super) fn eval_unfiltered_outputs<const OUTPUTS: usize>(&self, vars: EvaluationVars<F, D>) -> Vec<F::Extension> {
         let mut constraints = Vec::with_capacity(self.num_constraints());
 
         // Assert that `swap` is binary.
@@ -200,130 +246,14 @@ impl<F: RichField + Extendable<D>, const D: usize> Gate<F, D> for PoseidonGate<F
             round_ctr += 1;
         }
 
-        for i in 0..SPONGE_WIDTH {
+        for i in 0..OUTPUTS {
             constraints.push(state[i] - vars.local_wires[Self::wire_output(i)]);
         }
 
         constraints
     }
 
-    fn eval_unfiltered_base_one(
-        &self,
-        vars: EvaluationVarsBase<F>,
-        mut yield_constr: StridedConstraintConsumer<F>,
-    ) {
-        // Assert that `swap` is binary.
-        let swap = vars.local_wires[Self::WIRE_SWAP];
-        yield_constr.one(swap * swap.sub_one());
-
-        // Assert that each delta wire is set properly: `delta_i = swap * (rhs - lhs)`.
-        for i in 0..4 {
-            let input_lhs = vars.local_wires[Self::wire_input(i)];
-            let input_rhs = vars.local_wires[Self::wire_input(i + 4)];
-            let delta_i = vars.local_wires[Self::wire_delta(i)];
-            yield_constr.one(swap * (input_rhs - input_lhs) - delta_i);
-        }
-
-        // Compute the possibly-swapped input layer.
-        let mut state = [F::ZERO; SPONGE_WIDTH];
-        for i in 0..4 {
-            let delta_i = vars.local_wires[Self::wire_delta(i)];
-            let input_lhs = Self::wire_input(i);
-            let input_rhs = Self::wire_input(i + 4);
-            state[i] = vars.local_wires[input_lhs] + delta_i;
-            state[i + 4] = vars.local_wires[input_rhs] - delta_i;
-        }
-        for i in 8..SPONGE_WIDTH {
-            state[i] = vars.local_wires[Self::wire_input(i)];
-        }
-
-        let mut round_ctr = 0;
-
-        // First set of full rounds.
-        for r in 0..poseidon::HALF_N_FULL_ROUNDS {
-            <F as Poseidon>::constant_layer(&mut state, round_ctr);
-            if r != 0 {
-                for i in 0..SPONGE_WIDTH {
-                    let sbox_in = vars.local_wires[Self::wire_full_sbox_0(r, i)];
-                    yield_constr.one(state[i] - sbox_in);
-                    state[i] = sbox_in;
-                }
-            }
-            <F as Poseidon>::sbox_layer(&mut state);
-            state = <F as Poseidon>::mds_layer(&state);
-            round_ctr += 1;
-        }
-
-        // Partial rounds.
-        <F as Poseidon>::partial_first_constant_layer(&mut state);
-        state = <F as Poseidon>::mds_partial_layer_init(&state);
-        for r in 0..(poseidon::N_PARTIAL_ROUNDS - 1) {
-            let sbox_in = vars.local_wires[Self::wire_partial_sbox(r)];
-            yield_constr.one(state[0] - sbox_in);
-            state[0] = <F as Poseidon>::sbox_monomial(sbox_in);
-            state[0] += F::from_canonical_u64(<F as Poseidon>::FAST_PARTIAL_ROUND_CONSTANTS[r]);
-            state = <F as Poseidon>::mds_partial_layer_fast(&state, r);
-        }
-        let sbox_in = vars.local_wires[Self::wire_partial_sbox(poseidon::N_PARTIAL_ROUNDS - 1)];
-        yield_constr.one(state[0] - sbox_in);
-        state[0] = <F as Poseidon>::sbox_monomial(sbox_in);
-        state = <F as Poseidon>::mds_partial_layer_fast(&state, poseidon::N_PARTIAL_ROUNDS - 1);
-        round_ctr += poseidon::N_PARTIAL_ROUNDS;
-
-        // Second set of full rounds.
-        for r in 0..poseidon::HALF_N_FULL_ROUNDS {
-            <F as Poseidon>::constant_layer(&mut state, round_ctr);
-            for i in 0..SPONGE_WIDTH {
-                let sbox_in = vars.local_wires[Self::wire_full_sbox_1(r, i)];
-                yield_constr.one(state[i] - sbox_in);
-                state[i] = sbox_in;
-            }
-            <F as Poseidon>::sbox_layer(&mut state);
-            state = <F as Poseidon>::mds_layer(&state);
-            round_ctr += 1;
-        }
-
-        for i in 0..SPONGE_WIDTH {
-            yield_constr.one(state[i] - vars.local_wires[Self::wire_output(i)]);
-        }
-    }
-
-    /// Evaluates full `Packing::WIDTH`-row chunks with `eval_unfiltered_base_packed` and any
-    /// remaining rows with `eval_unfiltered_base_one`. The output layout is the one of the default
-    /// implementation: constraint `j` of row `i` is at index `j * batch_size + i`.
-    ///
-    /// When the packing width is 1 (no SIMD target features), every row takes the scalar path,
-    /// whose MDS and partial-round routines are specialised for scalars and are faster than the
-    /// generic packed ones instantiated at width 1.
-    fn eval_unfiltered_base_batch(&self, vars_base: EvaluationVarsBaseBatch<F>) -> Vec<F> {
-        let batch_size = vars_base.len();
-        let width = <F as Packable>::Packing::WIDTH;
-        let mut res = vec![F::ZERO; batch_size * self.num_constraints()];
-        let packed_rows = if width > 1 {
-            let (vars_packed_iter, _) = vars_base.pack::<<F as Packable>::Packing>();
-            let packed_rows = width * vars_packed_iter.len();
-            for (i, vars_packed) in vars_packed_iter.enumerate() {
-                self.eval_unfiltered_base_packed(
-                    vars_packed,
-                    StridedConstraintConsumer::new(&mut res, batch_size, width * i),
-                );
-            }
-            packed_rows
-        } else {
-            0
-        };
-        for i in packed_rows..batch_size {
-            self.eval_unfiltered_base_one(
-                vars_base.view(i),
-                StridedConstraintConsumer::new(&mut res, batch_size, i),
-            );
-        }
-        res
-    }
-
-    super::accumulate::impl_accumulate!(packed, tail = Scalar);
-
-    fn eval_unfiltered_circuit(
+    pub(super) fn eval_unfiltered_circuit_outputs<const OUTPUTS: usize>(
         &self,
         builder: &mut CircuitBuilder<F, D>,
         vars: EvaluationTargets<D>,
@@ -424,12 +354,148 @@ impl<F: RichField + Extendable<D>, const D: usize> Gate<F, D> for PoseidonGate<F
             round_ctr += 1;
         }
 
-        for i in 0..SPONGE_WIDTH {
+        for i in 0..OUTPUTS {
             constraints
                 .push(builder.sub_extension(state[i], vars.local_wires[Self::wire_output(i)]));
         }
 
         constraints
+    }
+}
+
+#[cfg(all(feature = "runtime-simd", target_arch = "x86_64", not(feature = "cuda")))]
+struct PoseidonBatch<'a, F: RichField, const D: usize>(EvaluationVarsBaseBatch<'a, F>);
+
+#[cfg(all(feature = "runtime-simd", target_arch = "x86_64", not(feature = "cuda")))]
+impl<F: RichField + Extendable<D>, const D: usize> crate::field::runtime::PackedTask<F>
+    for PoseidonBatch<'_, F, D>
+{
+    type Output = Vec<F>;
+
+    #[inline(always)]
+    fn run<P: PackedField<Scalar = F>>(self) -> Self::Output {
+        PoseidonGate::<F, D>::new().eval_batch::<P>(self.0)
+    }
+}
+
+impl<F: RichField + Extendable<D>, const D: usize> Gate<F, D> for PoseidonGate<F, D> {
+    fn id(&self) -> String {
+        format!("{self:?}<WIDTH={SPONGE_WIDTH}>")
+    }
+
+    fn serialize(
+        &self,
+        _dst: &mut Vec<u8>,
+        _common_data: &CommonCircuitData<F, D>,
+    ) -> IoResult<()> {
+        Ok(())
+    }
+
+    fn deserialize(_src: &mut Buffer, _common_data: &CommonCircuitData<F, D>) -> IoResult<Self> {
+        Ok(PoseidonGate::new())
+    }
+
+    fn eval_unfiltered(&self, vars: EvaluationVars<F, D>) -> Vec<F::Extension> {
+        self.eval_unfiltered_outputs::<SPONGE_WIDTH>(vars)
+    }
+
+    fn eval_unfiltered_base_one(
+        &self,
+        vars: EvaluationVarsBase<F>,
+        mut yield_constr: StridedConstraintConsumer<F>,
+    ) {
+        // Assert that `swap` is binary.
+        let swap = vars.local_wires[Self::WIRE_SWAP];
+        yield_constr.one(swap * swap.sub_one());
+
+        // Assert that each delta wire is set properly: `delta_i = swap * (rhs - lhs)`.
+        for i in 0..4 {
+            let input_lhs = vars.local_wires[Self::wire_input(i)];
+            let input_rhs = vars.local_wires[Self::wire_input(i + 4)];
+            let delta_i = vars.local_wires[Self::wire_delta(i)];
+            yield_constr.one(swap * (input_rhs - input_lhs) - delta_i);
+        }
+
+        // Compute the possibly-swapped input layer.
+        let mut state = [F::ZERO; SPONGE_WIDTH];
+        for i in 0..4 {
+            let delta_i = vars.local_wires[Self::wire_delta(i)];
+            let input_lhs = Self::wire_input(i);
+            let input_rhs = Self::wire_input(i + 4);
+            state[i] = vars.local_wires[input_lhs] + delta_i;
+            state[i + 4] = vars.local_wires[input_rhs] - delta_i;
+        }
+        for i in 8..SPONGE_WIDTH {
+            state[i] = vars.local_wires[Self::wire_input(i)];
+        }
+
+        let mut round_ctr = 0;
+
+        // First set of full rounds.
+        for r in 0..poseidon::HALF_N_FULL_ROUNDS {
+            <F as Poseidon>::constant_layer(&mut state, round_ctr);
+            if r != 0 {
+                for i in 0..SPONGE_WIDTH {
+                    let sbox_in = vars.local_wires[Self::wire_full_sbox_0(r, i)];
+                    yield_constr.one(state[i] - sbox_in);
+                    state[i] = sbox_in;
+                }
+            }
+            <F as Poseidon>::sbox_layer(&mut state);
+            state = <F as Poseidon>::mds_layer(&state);
+            round_ctr += 1;
+        }
+
+        // Partial rounds.
+        <F as Poseidon>::partial_first_constant_layer(&mut state);
+        state = <F as Poseidon>::mds_partial_layer_init(&state);
+        for r in 0..(poseidon::N_PARTIAL_ROUNDS - 1) {
+            let sbox_in = vars.local_wires[Self::wire_partial_sbox(r)];
+            yield_constr.one(state[0] - sbox_in);
+            state[0] = <F as Poseidon>::sbox_monomial(sbox_in);
+            state[0] += F::from_canonical_u64(<F as Poseidon>::FAST_PARTIAL_ROUND_CONSTANTS[r]);
+            state = <F as Poseidon>::mds_partial_layer_fast(&state, r);
+        }
+        let sbox_in = vars.local_wires[Self::wire_partial_sbox(poseidon::N_PARTIAL_ROUNDS - 1)];
+        yield_constr.one(state[0] - sbox_in);
+        state[0] = <F as Poseidon>::sbox_monomial(sbox_in);
+        state = <F as Poseidon>::mds_partial_layer_fast(&state, poseidon::N_PARTIAL_ROUNDS - 1);
+        round_ctr += poseidon::N_PARTIAL_ROUNDS;
+
+        // Second set of full rounds.
+        for r in 0..poseidon::HALF_N_FULL_ROUNDS {
+            <F as Poseidon>::constant_layer(&mut state, round_ctr);
+            for i in 0..SPONGE_WIDTH {
+                let sbox_in = vars.local_wires[Self::wire_full_sbox_1(r, i)];
+                yield_constr.one(state[i] - sbox_in);
+                state[i] = sbox_in;
+            }
+            <F as Poseidon>::sbox_layer(&mut state);
+            state = <F as Poseidon>::mds_layer(&state);
+            round_ctr += 1;
+        }
+
+        for i in 0..SPONGE_WIDTH {
+            yield_constr.one(state[i] - vars.local_wires[Self::wire_output(i)]);
+        }
+    }
+
+    fn eval_unfiltered_base_batch(&self, vars_base: EvaluationVarsBaseBatch<F>) -> Vec<F> {
+        #[cfg(all(feature = "runtime-simd", target_arch = "x86_64", not(feature = "cuda")))]
+        if let Some(packing) = vars_base.packing {
+            return packing.execute::<F, _>(PoseidonBatch::<F, D>(vars_base));
+        }
+        self.eval_batch::<<F as Packable>::Packing>(vars_base)
+    }
+
+    super::accumulate::impl_accumulate!(packed, tail = Scalar);
+
+    fn eval_unfiltered_circuit(
+        &self,
+        builder: &mut CircuitBuilder<F, D>,
+        vars: EvaluationTargets<D>,
+    ) -> Vec<ExtensionTarget<D>> {
+        self.eval_unfiltered_circuit_outputs::<SPONGE_WIDTH>(builder, vars)
     }
 
     fn generators(&self, row: usize, _local_constants: &[F]) -> Vec<WitnessGeneratorRef<F, D>> {
@@ -441,7 +507,8 @@ impl<F: RichField + Extendable<D>, const D: usize> Gate<F, D> for PoseidonGate<F
     }
 
     fn num_wires(&self) -> usize {
-        Self::end()
+        debug_assert_eq!(Self::end(), POSEIDON_WIRES);
+        POSEIDON_WIRES
     }
 
     fn num_constants(&self) -> usize {
@@ -453,11 +520,7 @@ impl<F: RichField + Extendable<D>, const D: usize> Gate<F, D> for PoseidonGate<F
     }
 
     fn num_constraints(&self) -> usize {
-        SPONGE_WIDTH * (poseidon::N_FULL_ROUNDS_TOTAL - 1)
-            + poseidon::N_PARTIAL_ROUNDS
-            + SPONGE_WIDTH
-            + 1
-            + 4
+        POSEIDON_CONSTRAINTS
     }
 }
 
@@ -598,21 +661,20 @@ impl<F: RichField + Extendable<D>, const D: usize> PackedEvaluableBase<F, D>
 }
 
 #[derive(Debug, Default)]
-pub struct PoseidonGenerator<F: RichField + Extendable<D> + Poseidon, const D: usize> {
-    row: usize,
-    _phantom: PhantomData<F>,
+pub struct PoseidonGenerator<F: RichField + Extendable<D> + Poseidon, const D: usize, const MERKLE: bool = false> {
+    pub(super) row: usize,
+    pub(super) _phantom: PhantomData<F>,
 }
 
-impl<F: RichField + Extendable<D> + Poseidon, const D: usize> SimpleGenerator<F, D>
-    for PoseidonGenerator<F, D>
+impl<F: RichField + Extendable<D> + Poseidon, const D: usize, const MERKLE: bool> SimpleGenerator<F, D>
+    for PoseidonGenerator<F, D, MERKLE>
 {
     fn id(&self) -> String {
-        "PoseidonGenerator".to_string()
+        if MERKLE { "MerklePoseidonGenerator" } else { "PoseidonGenerator" }.to_string()
     }
 
     fn dependencies(&self) -> Vec<Target> {
-        (0..SPONGE_WIDTH)
-            .map(|i| PoseidonGate::<F, D>::wire_input(i))
+        (if MERKLE { CHILDREN } else { 0..SPONGE_WIDTH })
             .chain(Some(PoseidonGate::<F, D>::WIRE_SWAP))
             .map(|column| Target::wire(self.row, column))
             .collect()
@@ -628,9 +690,12 @@ impl<F: RichField + Extendable<D> + Poseidon, const D: usize> SimpleGenerator<F,
             column,
         };
 
-        let mut state: [F; SPONGE_WIDTH] = core::array::from_fn(|i| {
-            witness.get_wire(local_wire(PoseidonGate::<F, D>::wire_input(i)))
-        });
+        let mut state = [F::ZERO; SPONGE_WIDTH];
+        let inputs = if MERKLE { CHILDREN } else { 0..SPONGE_WIDTH };
+        for (i, column) in inputs.enumerate() {
+            state[i] = witness.get_wire(local_wire(column));
+        }
+
         let swap = witness.get_wire(local_wire(PoseidonGate::<F, D>::WIRE_SWAP));
         debug_assert!(swap == F::ZERO || swap == F::ONE);
 
@@ -704,8 +769,9 @@ impl<F: RichField + Extendable<D> + Poseidon, const D: usize> SimpleGenerator<F,
             round_ctr += 1;
         }
 
-        for i in 0..SPONGE_WIDTH {
-            out_buffer.set_wire(local_wire(PoseidonGate::<F, D>::wire_output(i)), state[i])?
+        let outputs = if MERKLE { DIGEST } else { SPONGE_WIDTH..2 * SPONGE_WIDTH };
+        for (i, column) in outputs.enumerate() {
+            out_buffer.set_wire(local_wire(column), state[i])?
         }
 
         Ok(())

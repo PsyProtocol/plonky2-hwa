@@ -166,22 +166,10 @@ pub trait Gate<F: RichField + Extendable<D>, const D: usize>: 'static + Send + S
         num_selectors: usize,
         num_lookup_selectors: usize,
     ) -> Vec<F> {
-        let filters: Vec<_> = vars_batch
-            .iter()
-            .map(|vars| {
-                compute_filter(
-                    row,
-                    group_range.clone(),
-                    vars.local_constants[selector_index],
-                    num_selectors > 1,
-                )
-            })
-            .collect();
+        let unstripped = vars_batch;
         vars_batch.remove_prefix(num_selectors + num_lookup_selectors);
         let mut res_batch = self.eval_unfiltered_base_batch(vars_batch);
-        for res_chunk in res_batch.chunks_exact_mut(filters.len()) {
-            batch_multiply_inplace(res_chunk, &filters);
-        }
+        filter_base_batch(unstripped, row, selector_index, group_range, num_selectors, &mut res_batch);
         res_batch
     }
 
@@ -344,6 +332,31 @@ pub struct GateInstance<F: RichField + Extendable<D>, const D: usize> {
 pub struct PrefixedGate<F: RichField + Extendable<D>, const D: usize> {
     pub gate: GateRef<F, D>,
     pub prefix: Vec<bool>,
+}
+
+/// Apply the original gate selector after evaluating unfiltered constraints.
+pub(crate) fn filter_base_batch<F: RichField>(
+    vars_batch: EvaluationVarsBaseBatch<F>,
+    row: usize,
+    selector_index: usize,
+    group_range: Range<usize>,
+    num_selectors: usize,
+    res_batch: &mut [F],
+) {
+    let filters: Vec<_> = vars_batch
+        .iter()
+        .map(|vars| {
+            compute_filter(
+                row,
+                group_range.clone(),
+                vars.local_constants[selector_index],
+                num_selectors > 1,
+            )
+        })
+        .collect();
+    for res_chunk in res_batch.chunks_exact_mut(filters.len()) {
+        batch_multiply_inplace(res_chunk, &filters);
+    }
 }
 
 /// A gate's filter designed so that it is non-zero if `s = row`.

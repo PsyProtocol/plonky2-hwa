@@ -72,7 +72,12 @@ impl<F: RichField + Extendable<D>, const D: usize> CircuitBuilder<F, D> {
     ) -> ExtensionTarget<D> {
         let gate = ArithmeticExtensionGate::new_from_config(&self.config);
         let constants = vec![operation.const_0, operation.const_1];
-        let (gate, i) = self.find_slot(gate, &constants, &constants);
+        let (gate, i) = if let Some(row) = self.merkle_poseidon_rows.extension.next() {
+            self.gate_instances[row].constants.copy_from_slice(&constants);
+            (row, 0)
+        } else {
+            self.find_slot(gate, &constants, &constants)
+        };
         let wires_multiplicand_0 = ExtensionTarget::from_range(
             gate,
             ArithmeticExtensionGate::<D>::wires_ith_multiplicand_0(i),

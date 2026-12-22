@@ -6,11 +6,15 @@ use plonky2_field::polynomial::PolynomialCoeffs;
 
 use super::circuit_builder::{LookupChallenges, NUM_COINS_LOOKUP};
 use super::vars::EvaluationVarsBase;
+use crate::field::batch_util::batch_add_inplace;
 use crate::field::extension::{Extendable, FieldExtension};
 use crate::field::packable::Packable;
 use crate::field::packed::PackedField;
 use crate::field::types::Field;
 use crate::field::zero_poly_coset::ZeroPolyOnCoset;
+use crate::gates::gate::{filter_base_batch, Gate};
+use crate::gates::merkle_poseidon::MerklePoseidonGate;
+use crate::gates::poseidon::PoseidonGate;
 use crate::gates::lookup::LookupGate;
 use crate::gates::lookup_table::LookupTableGate;
 use crate::gates::selectors::LookupSelectors;
@@ -206,7 +210,7 @@ pub(crate) fn eval_vanishing_poly_base_batch<F: RichField + Extendable<D>, const
     let num_gate_constraints = common_data.num_gate_constraints;
 
     let constraint_terms_batch =
-        evaluate_gate_constraints_base_batch::<F, D>(common_data, vars_batch);
+        evaluate_gate_constraints_base_batch(common_data, vars_batch);
     debug_assert!(constraint_terms_batch.len() == n * num_gate_constraints);
 
     let num_challenges = common_data.config.num_challenges;
@@ -346,6 +350,7 @@ pub(crate) struct VanishingColumnsBatch<'a, F> {
 /// A no-lookup batch, borrowed only for the duration of a single dispatch.
 pub(crate) struct QuotientBatch<'a, F: RichField + Extendable<D>, const D: usize> {
     pub common_data: &'a CommonCircuitData<F, D>,
+    pub poseidon_pair: Option<PoseidonPair>,
     pub indices_batch: &'a [usize],
     pub xs_batch: &'a [F],
     pub vars_batch: EvaluationVarsBaseBatch<'a, F>,
@@ -405,6 +410,7 @@ fn eval_vanishing_poly_base_batch_packed<
 ) -> Vec<Vec<F>> {
     let QuotientBatch {
         common_data,
+        poseidon_pair,
         indices_batch,
         xs_batch,
         vars_batch,
@@ -445,7 +451,7 @@ fn eval_vanishing_poly_base_batch_packed<
     let local_wires = vars_batch.local_wires;
 
     let constraint_terms_batch =
-        evaluate_gate_constraints_base_batch::<F, D>(common_data, vars_batch);
+        evaluate_gate_constraints_with_pair(common_data, vars_batch, poseidon_pair);
     debug_assert!(constraint_terms_batch.len() == n * num_gate_constraints);
     let l_0_batch = z_h_on_coset.eval_l_0_batch(indices_batch, xs_batch);
 
@@ -871,6 +877,24 @@ pub fn evaluate_gate_constraints<F: RichField + Extendable<D>, const D: usize>(
     constraints
 }
 
+/// Resolve concrete gate types once per CPU quotient, outside the parallel batch loop.
+#[derive(Clone, Copy)]
+pub(crate) struct PoseidonPair {
+    ordinary: usize,
+    merkle: usize,
+}
+
+impl PoseidonPair {
+    pub(crate) fn find<F: RichField + Extendable<D>, const D: usize>(
+        common: &CommonCircuitData<F, D>,
+    ) -> Option<Self> {
+        let gates = &common.gates;
+        let merkle = gates.iter().position(|g| g.0.as_any().is::<MerklePoseidonGate>())?;
+        let ordinary = gates.iter().position(|g| g.0.as_any().is::<PoseidonGate<F, D>>())?;
+        Some(Self { ordinary, merkle })
+    }
+}
+
 /// Evaluate all gate constraints in the base field.
 ///
 /// Returns a vector of `num_gate_constraints * vars_batch.len()` field elements. The constraints
@@ -880,23 +904,50 @@ pub fn evaluate_gate_constraints_base_batch<F: RichField + Extendable<D>, const 
     common_data: &CommonCircuitData<F, D>,
     vars_batch: EvaluationVarsBaseBatch<F>,
 ) -> Vec<F> {
+    // Keep the reference evaluator independent of paired residual reuse.
+    evaluate_gate_constraints_with_pair(common_data, vars_batch, None)
+}
+
+pub(crate) fn evaluate_gate_constraints_with_pair<F: RichField + Extendable<D>, const D: usize>(
+    common_data: &CommonCircuitData<F, D>,
+    vars_batch: EvaluationVarsBaseBatch<F>,
+    poseidon_pair: Option<PoseidonPair>,
+) -> Vec<F> {
     let mut constraints_batch = vec![F::ZERO; common_data.num_gate_constraints * vars_batch.len()];
-    for (i, gate) in common_data.gates.iter().enumerate() {
-        let selector_index = common_data.selectors_info.selector_indices[i];
+    let gates = &common_data.gates;
+    let selectors = &common_data.selectors_info;
+    let num_selectors = selectors.num_selectors();
+    let mut pair = poseidon_pair.map(|indices| {
+        let mut vars = vars_batch;
+        vars.remove_prefix(num_selectors + common_data.num_lookup_selectors);
+        let full = PoseidonGate::<F, D>::new().eval_unfiltered_base_batch(vars);
+        let compressed = MerklePoseidonGate::from_poseidon_batch::<F, D>(vars, &full);
+        [(indices.ordinary, full), (indices.merkle, compressed)]
+    });
+    for (i, gate) in gates.iter().enumerate() {
+        let selector_index = selectors.selector_indices[i];
+        let group = selectors.groups[selector_index].clone();
         let len = gate.0.num_constraints() * vars_batch.len();
-        // Noop and lookup gates contribute no gate constraints. Lookup
-        // arguments are evaluated separately in the vanishing polynomial.
         if len == 0 {
+            continue;
+        }
+        let out = &mut constraints_batch[..len];
+        let cached = pair
+            .as_mut()
+            .and_then(|rows| rows.iter_mut().find(|(index, _)| *index == i));
+        if let Some((_, values)) = cached {
+            filter_base_batch(vars_batch, i, selector_index, group, num_selectors, values);
+            batch_add_inplace(out, values);
             continue;
         }
         gate.0.accumulate_filtered_base_batch(
             vars_batch,
             i,
             selector_index,
-            common_data.selectors_info.groups[selector_index].clone(),
-            common_data.selectors_info.num_selectors(),
+            group,
+            num_selectors,
             common_data.num_lookup_selectors,
-            &mut constraints_batch[..len],
+            out,
         );
     }
     constraints_batch
@@ -1379,6 +1430,7 @@ fn runtime_quotient_matches_scalar() {
                 vars_batch.packing = packing;
                 QuotientBatch {
                     common_data: &common,
+                    poseidon_pair: PoseidonPair::find(&common),
                     indices_batch: &indices,
                     xs_batch: &xs,
                     vars_batch,

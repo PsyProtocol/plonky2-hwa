@@ -14,7 +14,10 @@ cargo bench -p plonky2 --features runtime-simd --bench merkle_poseidon_batched -
 * CI runs `core` with the CPU feature matrix, checked unit tests and
   tamper rejection. A separate integration test exchanges serialized
   proofs between default and unchecked runtime-SIMD release builds in
-  both directions. It uses a small padded circuit with a public square.
+  both directions. The public inputs are a square and the root of a
+  two-level Merkle path. One reserved row forces the second compression
+  through ordinary Poseidon. The verifier must reject a change to each
+  public input separately.
 * `dispatch` asserts the expected widths under QEMU. Set `QEMU` to the
   user-mode x86-64 emulator path if it is not named `qemu-x86_64`.
 * `stress` needs AVX2. `asan` instruments the CPU tests. `formal` needs
@@ -24,11 +27,104 @@ cargo bench -p plonky2 --features runtime-simd --bench merkle_poseidon_batched -
   `wasm32-unknown-unknown` target installed.
 * On a CUDA host with the project GPU build dependencies configured,
   `bash plonky2/formal/check_cpu.sh cuda` runs the existing GPU integration
-  tests with both features enabled and requires a visible GPU.
+  tests and the packed Merkle quotient comparison with both features
+  enabled and requires a visible GPU.
 * The benchmark reports compile-time and Merkle widths separately. It
   covers a single short row, 135-element leaves and parent pairs at
   batch sizes 8 and 128. Keep `runtime-simd-check` off when benchmarking.
   The external psy-node GUTA fixture is not part of this workspace.
+
+## MerklePoseidonGate row equivalence
+
+`MerklePoseidonGate.lean` models a 135-wire row at extension degree 2.
+It proves the swap is boolean, orders the four pairs of child words and
+keeps all four capacity words zero. The reference side reconstructs an
+ordinary Poseidon row with all twelve outputs and two separate arithmetic
+rows. It defines the ordinary swap, delta and round residuals independently
+of the packed predicate. Extension multiplication uses coefficient pairs
+on the reference side and expanded coordinates on the packed side.
+`input_eq`, `standard_eq` and `arithmetic_eq` establish the correspondence
+under the stated field laws and shared round functions. `soundness` extends
+a packed witness to a full output state and `completeness` projects it back.
+Only the first four hash outputs may be observed by the caller.
+
+`cached_eq` covers all 118 residuals, including evaluations away from
+valid witnesses. It assumes the first 12 S-box wires determine the state
+used by the remaining rounds. It checks the copied range and the correction
+for the four relocated digest wires. Both evaluators use the same fresh
+prefix and three arithmetic residuals. The model leaves the round functions
+abstract and does not verify the Rust or CUDA implementations or the
+security of the proof system.
+
+The Rust test `merkle_poseidon_witness_and_each_residual` generates real
+witnesses for both swap directions and eight rotations of boundary inputs.
+It checks the digest and both arithmetic outputs, then changes each of
+118 constrained wires separately and checks the corresponding residual.
+It compares cached and scalar evaluations with the three ordinary Rust
+gates for every case. The reference reconstructs the eight missing outputs
+and checks all twelve output residuals again. A second test compares all
+118 retained residuals on 128 random extension-field rows and coefficients.
+These checks sample the correspondence between Rust and the Lean model.
+
+### Verifier wrapper and circuit composition
+
+Run `python3 plonky2/formal/check_merkle_gate.py` with Rust and Lean 4.16.
+This also checks the standalone row proofs. The script extracts the Rust
+`eval_unfiltered` wrapper, `poseidon_wires`, column functions and constants
+from the checkout. It compiles them against `merkle_symbols.rs` in a temporary
+directory. Each input wire has a distinct symbolic name. The harness checks
+the order of all 118 residuals, the four-output Poseidon call, and the
+extension gate's operands and coefficients. It emits the 135 symbolic
+sources (135 denotes zero) and the base multiply-add columns.
+
+The script appends those values and `MerkleRefinement.lean` to the row
+model. Lean checks every source index and proves `rust_packed` for arbitrary
+wire values under the two delegated gate contracts. The source extractor,
+Rust compiler, symbolic operators and interpretation of the trace are trusted.
+This check relies on the wrapper having no data-dependent control flow.
+Revisit the harness if that changes. Compiled field instructions, CUDA and
+the internals of the delegated gates are outside this check.
+
+The script also checks three parts of the gate integration.
+
+* **Builder.** The extracted `merkle_poseidon` method runs on named input
+  targets at two successive rows. It must issue exactly nine copies and
+  return the four digest targets. In `MerkleWitness.lean`, `builder_sound`
+  and `builder_complete` relate those copy equations to ordered inputs
+  and the digest. `base_slot` checks the zero-addend specialization.
+  The Rust test `merkle_poseidon_builder_copy_classes` inspects actual
+  representative indices for both arithmetic slots, hash inputs, unused
+  slots, renewed reservations and fallback. Allocation and the compiler
+  for copy constraints are tested on these cases, not formally verified.
+* **Witness generation.** `merkle_generator_symbols.rs` runs the extracted
+  `dependencies` and `run_once` for both swap bits, using abstract round
+  functions. It checks input locations, ordered state, identical round
+  calls, deltas, all 106 intermediate writes and four digest writes.
+  `generator_correct` constructs a satisfying row for arbitrary inputs
+  given a correct ordinary round trace. `preserved` proves generation
+  leaves input columns unchanged. The boundary tests also compare actual
+  ordinary and packed generator wires.
+* **Recursive evaluation.** The extracted `eval_unfiltered_circuit`
+  wrapper must emit the same 118 symbolic residuals as the native wrapper,
+  assuming correct extension gadgets and delegated gate evaluators.
+  `merkle_poseidon_recursive_residuals` additionally evaluates real targets
+  against three separate gates for swap values 0, 1, 2 and a random
+  extension element. It supplies no expected outputs to the generator.
+
+`circuit_eq` composes arbitrarily many such substitutions with shared
+witness wires. It assumes the same public inputs, copy constraints, other
+gates and per-row coefficients. The builder must establish this mapping.
+`soundness_transfer` and `completeness_transfer` show that measuring false
+acceptance or honest rejection against either relation gives the same
+result for the **same** protocol runs. Any error bound for the packed
+backend therefore also applies when judging those runs against the
+original relation. A bound for an older backend alone is insufficient.
+
+No concrete soundness error or honest-prover success probability follows
+from these statements alone. A full protocol proof would also have to
+justify the verifier and prover algorithms, polynomial identities and
+permutation and lookup arguments, commitment binding, FRI, transcript
+sampling and the Fiat–Shamir security model.
 
 ## Quotient equivalence
 
@@ -86,6 +182,7 @@ and Python 3. The Python command checks `CpuMerkle`, `CpuRounds` and
 
 ```sh
 lean plonky2/formal/CpuQuotient.lean
+python3 plonky2/formal/check_merkle_gate.py
 lean plonky2/formal/CpuFft.lean
 lean plonky2/formal/CpuLanes.lean
 lean plonky2/formal/CpuMul.lean
@@ -94,7 +191,8 @@ python3 plonky2/formal/check_sparse.py
 ```
 
 Check for a successful exit and inspect the printed axiom dependencies.
-The Merkle theorems use Lean's `propext` and `Quot.sound`. The bit-vector
+The Merkle proofs use `propext` and `Quot.sound`. The witness construction
+also uses `Classical.choice`. The bit-vector
 proofs also use `Classical.choice` and `Lean.ofReduceBool` through
 `bv_decide`. The sparse table certificate uses `native_decide` and
 `Lean.ofReduceBool`. Both tactics trust Lean's native evaluation.

@@ -31,7 +31,7 @@ use crate::plonk::config::{GenericConfig, Hasher, ProverCompute};
 use crate::plonk::plonk_common::PlonkOracle;
 use crate::plonk::proof::{OpeningSet, Proof, ProofWithPublicInputs};
 use crate::plonk::vanishing_poly::{
-    eval_vanishing_poly_base_batch, get_lut_poly, QuotientBatch, VanishingColumnsBatch,
+    eval_vanishing_poly_base_batch, get_lut_poly, PoseidonPair, QuotientBatch, VanishingColumnsBatch,
 };
 use crate::plonk::vars::EvaluationVarsBaseBatch;
 use crate::timed;
@@ -1063,6 +1063,7 @@ fn compute_quotient_polys_cpu<
     wires_commitment.try_materialize_leaves()?;
     zs_partial_products_and_lookup_commitment.try_materialize_leaves()?;
 
+    let poseidon_pair = PoseidonPair::find(common_data);
     let num_challenges = common_data.config.num_challenges;
     let has_lookup = common_data.num_lookup_polys != 0;
     let quotient_degree_bits = log2_ceil(common_data.quotient_degree_factor);
@@ -1287,6 +1288,7 @@ fn compute_quotient_polys_cpu<
         };
         Ok(QuotientBatch {
             common_data,
+            poseidon_pair,
             indices_batch,
             xs_batch: &shifted_xs_batch,
             vars_batch,

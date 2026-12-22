@@ -14,6 +14,7 @@ for suite in "$@"; do
         core)
             cargo test --release -p plonky2_field --features runtime-simd --lib -- \
                 runtime:: runtime_fft:: fused_fft_matches_naive_dft
+            cargo "${test_args[@]}" --lib merkle_poseidon
             cargo "${test_args[@]}" --features runtime-simd-check --lib
             dir=$(mktemp -d)
             trap 'rm -f "$dir/plain" "$dir/simd"; rmdir "$dir"' EXIT
@@ -38,6 +39,8 @@ for suite in "$@"; do
             ;;
         cuda)
             # Use the real CUDA build script and libraries on a configured GPU host.
+            PSY_REQUIRE_GPU=1 PLONKY2_GPU=1 PLONKY2_GPU_QUOTIENT=1 \
+                cargo "${test_args[@]}" --features cuda,runtime-simd --lib merkle_poseidon_quotient_on_gpu
             PSY_REQUIRE_GPU=1 PLONKY2_GPU="${PLONKY2_GPU:-1}" \
                 cargo test --release -p plonky2 --features cuda,runtime-simd --test gpu_pipeline
             ;;
@@ -61,12 +64,13 @@ for suite in "$@"; do
             RUSTFLAGS="-Zsanitizer=address -Cforce-frame-pointers=yes" \
                 cargo "${test_args[@]}" --target x86_64-unknown-linux-gnu --features runtime-simd-check \
                 --lib -- runtime_simd::tests merkle_tree::tests folded_rounds_match_sparse_coefficients \
-                state_layout_preserves_raw_lanes eval_fns runtime_quotient_matches_scalar test_proof_compression
+                state_layout_preserves_raw_lanes eval_fns runtime_quotient_matches_scalar test_proof_compression merkle_poseidon
             ;;
         formal)
             for module in CpuLanes CpuMul CpuMds CpuFft CpuQuotient; do
                 "${LEAN:-lean}" -DwarningAsError=true "plonky2/formal/$module.lean"
             done
+            python3 plonky2/formal/check_merkle_gate.py
             python3 plonky2/formal/check_sparse.py
             python3 -B plonky2/formal/test_check_kernels.py
             python3 plonky2/formal/check_kernels.py

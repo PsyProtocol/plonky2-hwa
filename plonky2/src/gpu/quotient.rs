@@ -28,6 +28,7 @@ use crate::gates::coset_interpolation::CosetInterpolationGate;
 use crate::gates::exponentiation::ExponentiationGate;
 use crate::gates::multiplication_extension::MulExtensionGate;
 use crate::gates::noop::NoopGate;
+use crate::gates::merkle_poseidon::MerklePoseidonGate;
 use crate::gates::poseidon::PoseidonGate;
 use crate::gates::poseidon_mds::PoseidonMdsGate;
 use crate::gates::public_input::PublicInputGate;
@@ -64,6 +65,7 @@ mod kind {
     pub const UNINTERLEAVE_B32: u32 = 19;
     pub const UNINTERLEAVE_U32: u32 = 20;
     pub const U32_RANGE_CHECK: u32 = 21;
+    pub const MERKLE_POSEIDON: u32 = 22;
 }
 
 /// Number of challenges the kernel is compiled for (`NC` in the kernel).
@@ -317,6 +319,8 @@ fn plan<F: RichField + Extendable<D>, const D: usize>(common: &CommonCircuitData
             d.kind = kind::POSEIDON_MDS;
         } else if any.is::<PoseidonGate<F, D>>() {
             d.kind = kind::POSEIDON;
+        } else if D == 2 && any.is::<MerklePoseidonGate>() {
+            d.kind = kind::MERKLE_POSEIDON;
         } else if let Some(x) = any.downcast_ref::<CosetInterpolationGate<F, D>>() {
             if x.subgroup_bits > MAX_CI_BITS || x.degree < 2 {
                 return Err(format!("CosetInterpolationGate with {} subgroup bits", x.subgroup_bits));
@@ -1421,18 +1425,59 @@ mod tests {
     use crate::plonk::circuit_data::CircuitConfig;
     use crate::plonk::config::PoseidonGoldilocksConfig;
 
+    // GPU counters are process-wide. Run only the selected test in a fresh
+    // process so concurrent proofs cannot satisfy its path assertions.
+    fn isolated_quotient_test(name: &str, run: fn() -> Result<()>) -> Result<()> {
+        const CHILD: &str = "PLONKY2_QUOTIENT_TEST_CHILD";
+        const DONE: &str = "PLONKY2_QUOTIENT_TEST_FINISHED";
+        if std::env::var(CHILD).as_deref() == Ok(name) {
+            if enabled() {
+                run()?;
+            } else {
+                anyhow::ensure!(!require_gpu(), "GPU quotient required but unavailable or disabled");
+                eprintln!("skipped: GPU quotient disabled or GPU unavailable");
+            }
+            println!("{DONE}");
+            return Ok(());
+        }
+
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .env(CHILD, name)
+            .args(["--exact", &format!("{module}::{name}"), "--nocapture"])
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
+        // libtest also exits successfully if --exact matches zero tests.
+        anyhow::ensure!(
+            output.status.success() && stdout.contains(DONE),
+            "{name} child failed or did not run ({}): {stdout}",
+            output.status
+        );
+        Ok(())
+    }
+
+    fn require_gpu() -> bool {
+        std::env::var("PSY_REQUIRE_GPU").as_deref() == Ok("1")
+    }
+
     /// A recursive verifier circuit uses every standard recursion gate; proving it with
     /// `PLONKY2_GPU=1 PLONKY2_GPU_QUOTIENT=1` runs the kernel, and the test build compares every
     /// GPU quotient with the CPU's (a mismatch panics with a per-gate diagnosis).
     #[test]
     fn recursive_circuit_quotient_on_gpu() -> Result<()> {
+        isolated_quotient_test("recursive_circuit_quotient_on_gpu", || check_recursive_quotient(false))
+    }
+
+    #[test]
+    fn merkle_poseidon_quotient_on_gpu() -> Result<()> {
+        isolated_quotient_test("merkle_poseidon_quotient_on_gpu", || check_recursive_quotient(true))
+    }
+
+    fn check_recursive_quotient(packed: bool) -> Result<()> {
         const D: usize = 2;
         type C = PoseidonGoldilocksConfig;
         type F = GoldilocksField;
-        if !enabled() {
-            eprintln!("skipped: GPU quotient disabled or GPU unavailable");
-            return Ok(());
-        }
         let config = CircuitConfig::standard_recursion_config();
 
         let mut builder = CircuitBuilder::<F, D>::new(config.clone());
@@ -1445,13 +1490,17 @@ mod tests {
         let mut builder = CircuitBuilder::<F, D>::new(config);
         let mut pw = PartialWitness::new();
         let pt = builder.add_virtual_proof_with_pis(&inner.common);
+        if packed {
+            builder.reserve_merkle_poseidon_rows(pt.proof.opening_proof.num_merkle_compressions());
+        }
         pw.set_proof_with_pis_target(&pt, &inner_proof)?;
         let vd = builder.add_virtual_verifier_data(inner.common.config.fri_config.cap_height);
         pw.set_cap_target(&vd.constants_sigmas_cap, &inner.verifier_only.constants_sigmas_cap)?;
         pw.set_hash_target(vd.circuit_digest, inner.verifier_only.circuit_digest)?;
         builder.verify_proof::<C>(&pt, &vd, &inner.common);
         let outer = builder.build::<C>();
-        plan(&outer.common).map_err(anyhow::Error::msg)?;
+        let gpu_plan = plan(&outer.common).map_err(anyhow::Error::msg)?;
+        assert_eq!(gpu_plan.gates.iter().any(|g| g.kind == kind::MERKLE_POSEIDON), packed);
 
         // Device memory shortages (other processes on a shared card) send paths to the CPU by
         // design; the assertions that a path ran are skipped when one happened.
@@ -1472,7 +1521,7 @@ mod tests {
         let leaves_before = super::device_leaf_commits();
         let proof = outer.prove(pw.clone())?;
         outer.verify(proof)?;
-        if shortages() != shortages_before {
+        if shortages() != shortages_before && !require_gpu() {
             eprintln!("device memory was short during the test: path assertions skipped");
             return Ok(());
         }
@@ -1504,7 +1553,7 @@ mod tests {
             let (fri_before, _, _, _) = super::super::fri::fri_stats();
             let proof = outer.prove(pw)?;
             outer.verify(proof)?;
-            if shortages() != shortages_before {
+            if shortages() != shortages_before && !require_gpu() {
                 eprintln!("device memory was short during the test: path assertions skipped");
                 return Ok(());
             }
@@ -1523,13 +1572,13 @@ mod tests {
     /// ExponentiationGate (with Arithmetic, Constant and PublicInput gates).
     #[test]
     fn exponentiation_quotient_on_gpu() -> Result<()> {
+        isolated_quotient_test("exponentiation_quotient_on_gpu", check_exponentiation_quotient)
+    }
+
+    fn check_exponentiation_quotient() -> Result<()> {
         const D: usize = 2;
         type C = PoseidonGoldilocksConfig;
         type F = GoldilocksField;
-        if !enabled() {
-            eprintln!("skipped: GPU quotient disabled or GPU unavailable");
-            return Ok(());
-        }
         let mut builder = CircuitBuilder::<F, D>::new(CircuitConfig::standard_recursion_config());
         let mut pw = PartialWitness::new();
         for k in 0..40u64 {

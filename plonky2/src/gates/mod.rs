@@ -33,6 +33,7 @@ pub mod exponentiation;
 pub mod gate;
 pub mod lookup;
 pub mod lookup_table;
+pub mod merkle_poseidon;
 pub mod multiplication_extension;
 pub mod noop;
 pub mod packed_util;

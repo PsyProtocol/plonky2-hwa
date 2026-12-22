@@ -170,6 +170,8 @@ pub struct CircuitBuilder<F: RichField + Extendable<D>, const D: usize> {
     constants_to_targets: HashMap<F, Target>,
     targets_to_constants: HashMap<Target, F>,
 
+    pub(crate) merkle_poseidon_rows: crate::gates::merkle_poseidon::MerklePoseidonRows,
+
     /// Memoized results of `arithmetic` calls.
     pub(crate) base_arithmetic_results: HashMap<BaseArithmeticOperation<F>, Target>,
 
@@ -220,6 +222,7 @@ impl<F: RichField + Extendable<D>, const D: usize> CircuitBuilder<F, D> {
             generators: Vec::new(),
             constants_to_targets: HashMap::new(),
             targets_to_constants: HashMap::new(),
+            merkle_poseidon_rows: Default::default(),
             base_arithmetic_results: HashMap::new(),
             arithmetic_results: HashMap::new(),
             current_slots: HashMap::new(),
@@ -1073,6 +1076,7 @@ impl<F: RichField + Extendable<D>, const D: usize> CircuitBuilder<F, D> {
         mut self,
         commit_to_sigma: bool,
     ) -> (CircuitData<F, C, D>, bool) {
+        self.finish_merkle_poseidon_rows();
         let mut timing = TimingTree::new("preprocess", Level::Trace);
 
         #[cfg(feature = "timing")]

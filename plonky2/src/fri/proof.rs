@@ -122,6 +122,22 @@ pub struct FriProofTarget<const D: usize> {
     pub pow_witness: Target,
 }
 
+impl<const D: usize> FriProofTarget<D> {
+    /// Number of parent hashes in all authentication paths of a standard FRI verification.
+    /// For Poseidon, reserve this many Merkle rows before building the verifier.
+    pub fn num_merkle_compressions(&self) -> usize {
+        self.query_round_proofs
+            .iter()
+            .map(|q| {
+                let initial = q.initial_trees_proof.evals_proofs.iter()
+                    .map(|(_, proof)| proof.siblings.len());
+                let steps = q.steps.iter().map(|step| step.merkle_proof.siblings.len());
+                initial.chain(steps).sum::<usize>()
+            })
+            .sum()
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Eq, PartialEq)]
 #[serde(bound = "")]
 pub struct CompressedFriProof<F: RichField + Extendable<D>, H: Hasher<F>, const D: usize> {

@@ -349,6 +349,7 @@ enum GateKind : u32 {
     G_UNINTERLEAVE_B32 = 19,  // p0 = num_ops
     G_UNINTERLEAVE_U32 = 20,  // p0 = num_ops
     G_U32_RANGE_CHECK = 21,   // p0 = num_input_limbs (2-bit aux limbs, 16 per input)
+    G_MERKLE_POSEIDON = 22,
 };
 
 struct GateDesc {
@@ -435,7 +436,13 @@ struct Sink {
     }
 };
 
+template <bool Merkle>
 __device__ __noinline__ void g_poseidon(const Point& p, Sink& s) {
+    // MerklePoseidonGate uses 0..8 for extension arithmetic, 8..12 for
+    // base arithmetic, 12..20 for children and 20..24 for the digest.
+    constexpr u32 input = Merkle ? SPONGE_WIDTH : 0;
+    constexpr u32 output = Merkle ? SPONGE_WIDTH + 8 : SPONGE_WIDTH;
+    constexpr u32 outputs = Merkle ? 4 : SPONGE_WIDTH;
     const u32 WIRE_SWAP = 2 * SPONGE_WIDTH, START_DELTA = 2 * SPONGE_WIDTH + 1, START_FULL_0 = START_DELTA + 4;
     const u32 START_PARTIAL = START_FULL_0 + SPONGE_WIDTH * (HALF_N_FULL_ROUNDS - 1);
     const u32 START_FULL_1 = START_PARTIAL + N_PARTIAL_ROUNDS;
@@ -443,16 +450,16 @@ __device__ __noinline__ void g_poseidon(const Point& p, Sink& s) {
     u64 swap = p.wire(WIRE_SWAP);
     s.one(gmul(swap, gsub(swap, 1)));
     for (u32 k = 0; k < 4; k++) {
-        u64 lhs = p.wire(k), rhs = p.wire(k + 4), delta = p.wire(START_DELTA + k);
+        u64 lhs = p.wire(input + k), rhs = p.wire(input + k + 4), delta = p.wire(START_DELTA + k);
         s.one(gsub(gmul(swap, gsub(rhs, lhs)), delta));
     }
     u64 st[SPONGE_WIDTH];
     for (u32 k = 0; k < 4; k++) {
         u64 delta = p.wire(START_DELTA + k);
-        st[k] = gadd(p.wire(k), delta);
-        st[k + 4] = gsub(p.wire(k + 4), delta);
+        st[k] = gadd(p.wire(input + k), delta);
+        st[k + 4] = gsub(p.wire(input + k + 4), delta);
     }
-    for (u32 k = 8; k < SPONGE_WIDTH; k++) st[k] = p.wire(k);
+    for (u32 k = 8; k < SPONGE_WIDTH; k++) st[k] = Merkle ? 0 : p.wire(k);
 
     u32 round_ctr = 0;
     for (u32 r = 0; r < HALF_N_FULL_ROUNDS; r++) {
@@ -511,7 +518,7 @@ __device__ __noinline__ void g_poseidon(const Point& p, Sink& s) {
         for (u32 k = 0; k < SPONGE_WIDTH; k++) st[k] = t[k];
         round_ctr++;
     }
-    for (u32 k = 0; k < SPONGE_WIDTH; k++) s.one(gsub(gcanon(st[k]), p.wire(SPONGE_WIDTH + k)));
+    for (u32 k = 0; k < outputs; k++) s.one(gsub(gcanon(st[k]), p.wire(output + k)));
 }
 
 __device__ __noinline__ void g_poseidon_mds(const Point& p, Sink& s) {
@@ -790,6 +797,12 @@ __device__ __noinline__ void g_uninterleave(const Point& p, const GateDesc& g, S
     }
 }
 
+__device__ __forceinline__ void arithmetic_ext(const Point& p, Sink& s, u32 k, u64 c0, u64 c1) {
+    E2 m0 = p.wire_ext(8 * k), m1 = p.wire_ext(8 * k + 2);
+    E2 ad = p.wire_ext(8 * k + 4), out = p.wire_ext(8 * k + 6);
+    s.ext(esub(out, eadd(escal(emul(m0, m1), c0), escal(ad, c1))));
+}
+
 __device__ void eval_gate(const Point& p, const GateDesc& g, const u64* gate_data, Sink& s) {
     switch (g.kind) {
     case G_NOOP:
@@ -823,10 +836,7 @@ __device__ void eval_gate(const Point& p, const GateDesc& g, const u64* gate_dat
     }
     case G_ARITH_EXT: {
         u64 c0 = p.cons(0), c1 = p.cons(1);
-        for (u32 k = 0; k < g.p0; k++) {
-            E2 m0 = p.wire_ext(8 * k), m1 = p.wire_ext(8 * k + 2), ad = p.wire_ext(8 * k + 4), out = p.wire_ext(8 * k + 6);
-            s.ext(esub(out, eadd(escal(emul(m0, m1), c0), escal(ad, c1))));
-        }
+        for (u32 k = 0; k < g.p0; k++) arithmetic_ext(p, s, k, c0, c1);
         break;
     }
     case G_MUL_EXT: {
@@ -866,7 +876,12 @@ __device__ void eval_gate(const Point& p, const GateDesc& g, const u64* gate_dat
         g_poseidon_mds(p, s);
         break;
     case G_POSEIDON:
-        g_poseidon(p, s);
+        g_poseidon<false>(p, s);
+        break;
+    case G_MERKLE_POSEIDON:
+        g_poseidon<true>(p, s);
+        arithmetic_ext(p, s, 0, p.cons(0), p.cons(1));
+        s.one(gsub(p.wire(11), gadd(gmul(p.wire(8), p.wire(9)), p.wire(10))));
         break;
     case G_COSET_INTERP:
         g_coset_interp(p, g, gate_data + g.data_off, s);

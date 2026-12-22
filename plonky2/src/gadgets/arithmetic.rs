@@ -89,16 +89,25 @@ impl<F: RichField + Extendable<D>, const D: usize> CircuitBuilder<F, D> {
     }
 
     fn add_base_arithmetic_operation(&mut self, operation: BaseArithmeticOperation<F>) -> Target {
-        let gate = ArithmeticGate::new_from_config(&self.config);
-        let constants = vec![operation.const_0, operation.const_1];
-        let (gate, i) = self.find_slot(gate, &constants, &constants);
+        let can_pack = operation.const_0 == F::ONE
+            && (operation.const_1 == F::ONE || operation.const_1 == F::ZERO);
+        let reserved = if can_pack { self.merkle_poseidon_rows.base.next() } else { None };
+        let (gate, i, addend) = if let Some(row) = reserved {
+            let addend = if operation.const_1 == F::ZERO { self.zero() } else { operation.addend };
+            (row, crate::gates::merkle_poseidon::BASE_SLOT, addend)
+        } else {
+            let gate = ArithmeticGate::new_from_config(&self.config);
+            let constants = vec![operation.const_0, operation.const_1];
+            let (row, slot) = self.find_slot(gate, &constants, &constants);
+            (row, slot, operation.addend)
+        };
         let wires_multiplicand_0 = Target::wire(gate, ArithmeticGate::wire_ith_multiplicand_0(i));
         let wires_multiplicand_1 = Target::wire(gate, ArithmeticGate::wire_ith_multiplicand_1(i));
         let wires_addend = Target::wire(gate, ArithmeticGate::wire_ith_addend(i));
 
         self.connect(operation.multiplicand_0, wires_multiplicand_0);
         self.connect(operation.multiplicand_1, wires_multiplicand_1);
-        self.connect(operation.addend, wires_addend);
+        self.connect(addend, wires_addend);
 
         Target::wire(gate, ArithmeticGate::wire_ith_output(i))
     }

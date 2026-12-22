@@ -176,7 +176,8 @@ pub mod default {
             ReducingGenerator<D>,
             ReducingExtensionGenerator<D>,
             SplitGenerator,
-            WireSplitGenerator
+            WireSplitGenerator,
+            PoseidonGenerator<F, D, true>
         }
     }
 }
