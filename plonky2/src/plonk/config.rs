@@ -199,6 +199,72 @@ pub trait ProverCompute<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>
     ) -> anyhow::Result<MerkleTree<F, C::Hasher>>;
 }
 
+const LDE_BATCH_COLUMNS: usize = 32;
+const LDE_BATCH_COLUMN_THRESHOLD: usize = 64;
+const LDE_BATCH_MIN_DEGREE: usize = 1024;
+
+/// All columns of a commitment must use the same FFT domain.
+fn commitment_dimensions<F: RichField>(
+    mut lengths: impl Iterator<Item = usize>,
+    rate_bits: usize,
+) -> anyhow::Result<(usize, usize)> {
+    let degree = lengths.next().ok_or_else(|| anyhow::anyhow!("empty polynomial batch"))?;
+    anyhow::ensure!(degree.is_power_of_two(), "invalid polynomial length {degree}");
+    for (i, len) in lengths.enumerate() {
+        anyhow::ensure!(
+            len == degree,
+            "polynomial column {} has length {len}, expected {degree}",
+            i + 1
+        );
+    }
+    // Checking only the shift count would still allow high bits of degree
+    // to be shifted out. Validate the entire domain before any CPU or GPU FFT.
+    let degree_bits = log2_strict(degree);
+    anyhow::ensure!(
+        rate_bits < usize::BITS as usize - degree_bits
+            && degree_bits + rate_bits <= F::TWO_ADICITY,
+        "invalid LDE domain for degree {degree} and rate_bits {rate_bits}"
+    );
+    Ok((degree, degree << rate_bits))
+}
+
+/// Append consecutive columns to each leaf in polynomial order. Bit reversal
+/// is applied once to the complete rows, exactly as for the full transpose.
+fn lde_leaves_in_batches<F: RichField>(
+    polynomials: &[PolynomialCoeffs<F>],
+    rows: usize,
+    rate_bits: usize,
+    fft_root_table: Option<&FftRootTable<F>>,
+) -> Vec<Vec<F>> {
+    let mut leaves = vec![Vec::new(); rows];
+    for batch in polynomials.chunks(LDE_BATCH_COLUMNS) {
+        let columns: Vec<Vec<F>> = crate::util::stage_log::acc("lde", || {
+            batch
+                .par_iter()
+                .map(|p| {
+                    // Shift before padding: zero coefficients stay zero on the coset.
+                    let mut coeffs = Vec::with_capacity(rows);
+                    coeffs.extend(F::coset_shift().powers().zip(&p.coeffs).map(|(r, &c)| r * c));
+                    coeffs.resize(rows, F::ZERO);
+                    PolynomialCoeffs::new(coeffs)
+                        .fft_with_options(Some(rate_bits), fft_root_table)
+                        .values
+                })
+                .collect()
+        });
+        crate::util::stage_log::acc("transpose_bitrev", || {
+            leaves.par_iter_mut().enumerate().for_each(|(i, leaf)| {
+                if leaf.is_empty() {
+                    leaf.reserve_exact(polynomials.len());
+                }
+                leaf.extend(columns.iter().map(|column| column[i]));
+            });
+        });
+    }
+    crate::util::stage_log::acc("transpose_bitrev", || reverse_index_bits_in_place(&mut leaves));
+    leaves
+}
+
 /// Default CPU implementation of `ProverCompute`.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct CpuProverCompute;
@@ -215,7 +281,9 @@ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
     ) -> anyhow::Result<PolynomialBatch<F, C, D>> {
         //println!("CPU ProverCompute::compute_from_coeffs called");
         let commit_start = crate::util::stage_log::generators_start();
-        let lg_n = polynomials.first().map_or(0, |p| log2_strict(p.len()));
+        let (degree, rows) =
+            commitment_dimensions::<F>(polynomials.iter().map(PolynomialCoeffs::len), rate_bits)?;
+        let lg_n = log2_strict(degree);
         let cols = polynomials.len();
         #[cfg(feature = "cuda")]
         let cpu_reason = match crate::gpu::try_commit::<F, C::Hasher>(&polynomials, rate_bits, blinding, cap_height) {
@@ -235,32 +303,41 @@ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
         const SALT_SIZE: usize = 4;
         let salt_size = if blinding { SALT_SIZE } else { 0 };
 
-        let degree = polynomials[0].len();
-        let degree_log = log2_strict(degree);
+        // Bound the temporary column storage for wide commitments. Leave blinded
+        // batches on the original path, including salt generation and ordering.
+        let leaves = if !blinding && cols > LDE_BATCH_COLUMN_THRESHOLD
+            && degree >= LDE_BATCH_MIN_DEGREE
+        {
+            timed!(
+                timing,
+                "generate LDE leaves in batches",
+                lde_leaves_in_batches(&polynomials, rows, rate_bits, fft_root_table)
+            )
+        } else {
+            let lde_values: Vec<Vec<F>> = timed!(
+                timing,
+                "generate LDE values",
+                crate::util::stage_log::acc("lde", || polynomials
+                    .par_iter()
+                    .map(|p| {
+                        p.lde(rate_bits)
+                            .coset_fft_with_options(F::coset_shift(), Some(rate_bits), fft_root_table)
+                            .values
+                    })
+                    .chain(
+                        (0..salt_size)
+                            .into_par_iter()
+                            .map(|_| F::rand_vec(rows)),
+                    )
+                    .collect())
+            );
 
-        let lde_values: Vec<Vec<F>> = timed!(
-            timing,
-            "generate LDE values",
-            crate::util::stage_log::acc("lde", || polynomials
-                .par_iter()
-                .map(|p| {
-                    p.lde(rate_bits)
-                        .coset_fft_with_options(F::coset_shift(), Some(rate_bits), fft_root_table)
-                        .values
-                })
-                .chain(
-                    (0..salt_size)
-                        .into_par_iter()
-                        .map(|_| F::rand_vec(degree << rate_bits)),
-                )
-                .collect())
-        );
-
-        let leaves = crate::util::stage_log::acc("transpose_bitrev", || {
-            let mut leaves = transpose(&lde_values);
-            reverse_index_bits_in_place(&mut leaves);
-            leaves
-        });
+            crate::util::stage_log::acc("transpose_bitrev", || {
+                let mut leaves = transpose(&lde_values);
+                reverse_index_bits_in_place(&mut leaves);
+                leaves
+            })
+        };
 
         let merkle_tree = timed!(
             timing,
@@ -275,7 +352,7 @@ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
         Ok(PolynomialBatch {
             polynomials,
             merkle_tree,
-            degree_log,
+            degree_log: lg_n,
             rate_bits,
             blinding,
         })
@@ -289,7 +366,8 @@ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
         cap_height: usize,
         fft_root_table: Option<&FftRootTable<F>>,
     ) -> anyhow::Result<PolynomialBatch<F, C, D>> {
-        //println!("CPU ProverCompute::compute_from_values called");
+        // Reject malformed columns before the GPU attempt or any CPU IFFT.
+        commitment_dimensions::<F>(values.iter().map(PolynomialValues::len), rate_bits)?;
         #[cfg(feature = "cuda")]
         if let Ok((merkle_tree, polynomials)) =
             crate::gpu::try_commit_values::<F, C::Hasher>(&values, rate_bits, blinding, cap_height)
@@ -415,4 +493,70 @@ impl GenericConfig<2> for KeccakGoldilocksConfig {
     type Hasher = KeccakHash<25>;
     type InnerHasher = PoseidonHash;
     type Compute = CpuProverCompute;
+}
+
+#[cfg(test)]
+#[test]
+fn batched_lde_leaves_match_full_transpose() {
+    use crate::field::{fft::fft_root_table, types::Field};
+
+    type F = GoldilocksField;
+    for (cols, degree, rate_bits) in [(65, 1024, 1), (135, 1024, 3), (224, 1024, 3)] {
+        let polys: Vec<_> = (0..cols)
+            .map(|i| PolynomialCoeffs::new((0..degree)
+                .map(|j| F::from_canonical_usize(i * degree + j + 1))
+                .collect()))
+            .collect();
+        let table = fft_root_table::<F>(degree << rate_bits);
+        let columns: Vec<_> = polys.iter().map(|p| {
+            p.lde(rate_bits)
+                .coset_fft_with_options(F::coset_shift(), Some(rate_bits), Some(&table))
+                .values
+        }).collect();
+        let mut expected = transpose(&columns);
+        reverse_index_bits_in_place(&mut expected);
+        for roots in [None, Some(&table)] {
+            let actual = lde_leaves_in_batches(&polys, degree << rate_bits, rate_bits, roots);
+            assert_eq!(actual.len(), expected.len());
+            for (row, (a, b)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(a, b, "leaf {row} of {cols} columns");
+            }
+        }
+    }
+}
+
+#[test]
+fn commitments_reject_invalid_column_lengths() {
+    type Batch = PolynomialBatch<GoldilocksField, PoseidonGoldilocksConfig, 2>;
+    let mut timing = TimingTree::default();
+    for columns in [
+        vec![],
+        vec![PolynomialCoeffs::empty()],
+        vec![PolynomialCoeffs::zero(3)],
+    ] {
+        assert!(Batch::from_coeffs(columns, 1, false, 0, &mut timing, None).is_err());
+    }
+    // Exercise both sides of the batching threshold and the blinded path.
+    for (width, len, blinded) in [(64, 512, false), (65, 2048, false), (65, 512, true)] {
+        let mut columns = vec![PolynomialCoeffs::zero(1024); width];
+        columns[width - 1] = PolynomialCoeffs::zero(len);
+        assert!(Batch::from_coeffs(columns, 1, blinded, 0, &mut timing, None).is_err());
+    }
+    let values = vec![PolynomialValues::zero(8), PolynomialValues::zero(4)];
+    assert!(Batch::from_values(values, 1, false, 0, &mut timing, None).is_err());
+}
+
+#[test]
+fn commitments_reject_oversized_lde_domains() {
+    type F = GoldilocksField;
+    type Batch = PolynomialBatch<F, PoseidonGoldilocksConfig, 2>;
+    let mut timing = TimingTree::default();
+    // Include a shift smaller than the word width that would discard the
+    // degree's leading bit, and a domain beyond the field's two-adicity.
+    for rate in [usize::BITS as usize - 3, usize::MAX, 30] {
+        let coeffs = vec![PolynomialCoeffs::zero(8)];
+        assert!(Batch::from_coeffs(coeffs, rate, false, 0, &mut timing, None).is_err());
+        let values = vec![PolynomialValues::zero(8)];
+        assert!(Batch::from_values(values, rate, true, 0, &mut timing, None).is_err());
+    }
 }

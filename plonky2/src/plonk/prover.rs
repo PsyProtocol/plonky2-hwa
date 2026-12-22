@@ -406,21 +406,20 @@ where
             l.mark("partial_products");
         }
         // Z is expected at the front of our batch; see `zs_range` and `partial_products_range`.
-        let plonk_z_vecs = partial_products_and_zs
+        let mut zs_partial_products_lookups: Vec<_> = partial_products_and_zs
             .iter_mut()
             .map(|partial_products_and_z| partial_products_and_z.pop().unwrap())
             .collect();
-        let zs_partial_products = [plonk_z_vecs, partial_products_and_zs.concat()].concat();
+        zs_partial_products_lookups.extend(partial_products_and_zs.into_iter().flatten());
 
         // All lookup polys: RE and partial SLDCs.
         let lookup_polys =
             compute_all_lookup_polys(&witness, &deltas, prover_data, common_data, has_lookup);
 
-        let zs_partial_products_lookups = if has_lookup {
-            [zs_partial_products, lookup_polys].concat()
-        } else {
-            zs_partial_products
-        };
+        drop(witness);
+        if has_lookup {
+            zs_partial_products_lookups.extend(lookup_polys);
+        }
 
         timed!(
             timing,
