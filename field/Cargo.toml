@@ -11,8 +11,11 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
-# Optional x86-64 runtime dispatch for Poseidon Merkle batches.
+# Optional x86-64 runtime dispatch for Goldilocks FFTs and Poseidon Merkle batches.
 runtime-simd = ["std"]
+runtime-simd-check = ["runtime-simd"]
+# Retain the original CPU fallback in CUDA builds.
+cuda = []
 default = ["ts-rs"]
 std = []
 serialize_rkyv = ["dep:rkyv"]

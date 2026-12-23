@@ -559,3 +559,112 @@ fn fused_fft_matches_naive_dft() {
         assert_eq!(back, coeffs);
     }
 }
+
+#[cfg(all(
+    feature = "runtime-simd",
+    target_arch = "x86_64",
+    not(target_feature = "avx2"),
+    not(feature = "cuda")
+))]
+mod runtime_fft {
+    use super::*;
+    use crate::runtime::fft::{run, Dispatch};
+    use crate::runtime::Packing;
+
+    #[test]
+    fn dispatch_and_padding() {
+        let width = Packing::detect().width();
+        if let Ok(expected) = std::env::var("PLONKY2_TEST_WIDTH") {
+            assert_eq!(width, expected.parse::<usize>().unwrap());
+        }
+        let mut rng = Rng(0xfeed);
+        for lg in 0..=10 {
+            let n = 1 << lg;
+            let roots = fft_root_table(n);
+            let input = gen_input(&mut rng, Pattern::EdgeMix, lg, 0);
+            let mut data = input.clone();
+            reverse_index_bits_in_place(&mut data);
+            let used = F::try_fft(&mut data, 0, lg, &roots);
+            assert_eq!(used, width > 1 && n >= 2 * width);
+            let reference = fft_reference::fft(PolynomialCoeffs::new(input.clone()));
+            if used {
+                assert_raw_eq(&data, &reference.values, &|| format!("dispatch n={n}"));
+            }
+            let transformed = fft::fft(PolynomialCoeffs::new(input.clone()));
+            assert_raw_eq(&transformed.values, &reference.values, &|| {
+                format!("fft n={n}")
+            });
+            let inverse = fft::ifft(transformed);
+            assert_eq!(inverse.coeffs, input);
+            assert_raw_eq(
+                &inverse.coeffs,
+                &fft_reference::ifft(reference).coeffs,
+                &|| format!("ifft n={n}"),
+            );
+            for r in 0..=lg {
+                let mut padded = input[..n >> r].to_vec();
+                let actual = fft::fft_with_padding(padded.clone(), r, &roots);
+                padded.resize(n, F::ZERO);
+                let expected = fft_reference::fft(PolynomialCoeffs::new(padded));
+                assert_raw_eq(&actual.values, &expected.values, &|| {
+                    format!("padding n={n} r={r}")
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn custom_roots_only_read_active_entries() {
+        // Include both local and fused layers. The scalar kernel ignores
+        // rows skipped by zero expansion and any trailing twiddles.
+        let lg = 15;
+        let mut rng = Rng(0x5eed);
+        for r in [1, 3, lg] {
+            let mut roots = fft_root_table(1 << lg);
+            for (layer, row) in roots.iter_mut().enumerate() {
+                if layer < r {
+                    row.clear();
+                } else {
+                    row.push(F::ONE);
+                }
+            }
+            let mut input = gen_input(&mut rng, Pattern::EdgeMix, lg, r);
+            reverse_index_bits_in_place(&mut input);
+            let mut expected = input.clone();
+            prepare_fill(&mut expected, r);
+            fft_reference::fft_classic_simd::<F>(&mut expected, r, lg, &roots);
+            for packing in [Packing::avx2(), Packing::avx512()].into_iter().flatten() {
+                let mut data = input.clone();
+                assert!(run(packing, &mut data, r, lg, &roots));
+                assert_raw_eq(&data, &expected, &|| {
+                    format!("width={} r={r}", packing.width())
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn each_backend_matches_scalar_words() {
+        for packing in [Packing::avx2(), Packing::avx512()].into_iter().flatten() {
+            let width = packing.width();
+            eprintln!("testing FFT width {width}");
+            let mut rng = Rng(0xa11ce);
+            for lg in log2_strict(width) + 1..=17 {
+                for roots in [fft_root_table(1 << lg), random_root_table(&mut rng, lg)] {
+                    for r in zero_factors(lg) {
+                        // Offset the input by a scalar to exercise unaligned vectors.
+                        let mut buf = gen_input(&mut rng, Pattern::EdgeMix, lg, 0);
+                        buf.insert(0, F::ONE);
+                        let data = &mut buf[1..];
+                        let mut expected = data.to_vec();
+                        prepare_fill(&mut expected, r);
+                        fft_reference::fft_classic_simd::<F>(&mut expected, r, lg, &roots);
+                        assert!(run(packing, data, r, lg, &roots));
+                        assert_raw_eq(data, &expected, &|| format!("width={width} lg={lg} r={r}"));
+                        assert_eq!(buf[0], F::ONE);
+                    }
+                }
+            }
+        }
+    }
+}

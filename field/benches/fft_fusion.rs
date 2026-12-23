@@ -8,10 +8,10 @@
 //! `FFT_BENCH_THREADS` sets the rayon pool size of the LDE scenario (default 24).
 
 use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion};
-use plonky2_field::fft::{fft_root_table, fft_with_options};
+use plonky2_field::fft::{fft_root_table, fft_with_options, ifft_with_options};
 use plonky2_field::fft_reference;
 use plonky2_field::goldilocks_field::GoldilocksField;
-use plonky2_field::polynomial::PolynomialCoeffs;
+use plonky2_field::polynomial::{PolynomialCoeffs, PolynomialValues};
 use plonky2_field::types::Sample;
 use rayon::prelude::*;
 
@@ -26,10 +26,17 @@ const FUSED: &str = if cfg!(feature = "fft-prefetch") {
 fn bench_single(c: &mut Criterion) {
     let mut group = c.benchmark_group("fft_single");
     group.sample_size(20);
-    for lg_n in [16, 18, 20, 22] {
+    for lg_n in [13, 16, 18, 20, 22] {
         let n = 1usize << lg_n;
         let table = fft_root_table::<F>(n);
         let input = F::rand_vec(n);
+        group.bench_with_input(BenchmarkId::new("inverse", lg_n), &lg_n, |b, _| {
+            b.iter_batched(
+                || PolynomialValues::new(input.clone()),
+                |p| ifft_with_options(p, None, Some(&table)),
+                BatchSize::LargeInput,
+            )
+        });
         group.bench_with_input(BenchmarkId::new("old", lg_n), &lg_n, |b, _| {
             b.iter_batched(
                 || PolynomialCoeffs::new(input.clone()),

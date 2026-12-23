@@ -12,7 +12,8 @@ if [[ $# == 0 ]]; then set -- core; fi
 for suite in "$@"; do
     case "$suite" in
         core)
-            cargo test --release -p plonky2_field --features runtime-simd --lib runtime::
+            cargo test --release -p plonky2_field --features runtime-simd --lib -- \
+                runtime:: runtime_fft:: fused_fft_matches_naive_dft
             cargo "${test_args[@]}" --features runtime-simd-check --lib
             dir=$(mktemp -d)
             trap 'rm -f "$dir/plain" "$dir/simd"; rmdir "$dir"' EXIT
@@ -24,6 +25,7 @@ for suite in "$@"; do
             PLONKY2_TEST_WIDTH=1 PLONKY2_TEST_READ_PROOF="$dir/simd" "${interop[@]}"
             ;;
         stress)
+            cargo test --release -p plonky2_field --features runtime-simd --lib fft_equivalence_tests
             cargo "${test_args[@]}" --features runtime-simd-check --lib -- \
                 --include-ignored --nocapture runtime_simd::stress folded_rounds_match_sparse_coefficients
             ;;
@@ -45,17 +47,24 @@ for suite in "$@"; do
                 if [[ "$cpu" == Haswell ]]; then width=4; fi
                 PLONKY2_TEST_WIDTH="$width" \
                 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="${QEMU:-qemu-x86_64} -cpu $cpu" \
+                    cargo test --release -p plonky2_field --features runtime-simd --lib \
+                    runtime_fft::dispatch_and_padding
+                PLONKY2_TEST_WIDTH="$width" \
+                CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="${QEMU:-qemu-x86_64} -cpu $cpu" \
                     "${interop[@]}" --features runtime-simd -- --nocapture
             done
             ;;
         asan)
+            RUSTFLAGS="-Zsanitizer=address -Cforce-frame-pointers=yes" \
+                cargo test --release -p plonky2_field --target x86_64-unknown-linux-gnu \
+                --features runtime-simd-check --lib runtime_fft::
             RUSTFLAGS="-Zsanitizer=address -Cforce-frame-pointers=yes" \
                 cargo "${test_args[@]}" --target x86_64-unknown-linux-gnu --features runtime-simd-check \
                 --lib -- runtime_simd::tests merkle_tree::tests folded_rounds_match_sparse_coefficients \
                 state_layout_preserves_raw_lanes
             ;;
         formal)
-            for module in CpuLanes CpuMul CpuMds; do
+            for module in CpuLanes CpuMul CpuMds CpuFft; do
                 "${LEAN:-lean}" -DwarningAsError=true "plonky2/formal/$module.lean"
             done
             python3 plonky2/formal/check_sparse.py

@@ -1,4 +1,4 @@
-# CPU Merkle equivalence
+# CPU FFT and Merkle equivalence
 
 Run the CPU regression suites from the repository root on Linux x86-64.
 Use a baseline build without global SIMD flags. The runner selects
@@ -30,6 +30,37 @@ cargo bench -p plonky2 --features runtime-simd --bench merkle_poseidon_batched -
   batch sizes 8 and 128. Keep `runtime-simd-check` off when benchmarking.
   The external psy-node GUTA fixture is not part of this workspace.
 
+## FFT equivalence
+
+`CpuFft.lean` checks raw-word carry and borrow corrections against a
+65-bit specification. The small-stage proof enumerates every valid output
+position after two interleaves at widths 4 and 8. The wide-stage proof
+covers any positive number of vectors per half. Both compare the two
+source indices, twiddle and output half to a scalar radix-2 butterfly.
+Separate lemmas cover aligned zero expansion and the fused row offsets.
+
+`fft_eq` lifts the one-layer result to any list of supported stages with
+arbitrary input words and twiddles. `ifft_eq` applies the common reversal
+and scaling. These theorems require identical input after bit reversal and
+zero expansion, the same stage sequence, and raw multiplication equality.
+The arithmetic and assembly checks below provide separate evidence for
+the multiplication premise. The models do not extract the Rust loops or
+prove that the cache scheduler visits every tile exactly once. They prove
+equivalence to a scalar transform under these assumptions, without deriving
+the DFT or inverse identity from field axioms.
+
+`core` runs small DFT and round-trip tests, raw boundary cases, padding,
+and each available backend against the layer-by-layer scalar reference.
+`dispatch` also exercises the FFT selector under QEMU. `stress` adds the
+full reference suite through 2^22 elements, including arbitrary root tables.
+Compare baseline and runtime FFT and IFFT timings with the same compiler
+and no global target flags. Leave the diagnostic checker off.
+
+```sh
+cargo bench -p plonky2_field --features fft-reference --bench fft_fusion -- 'fft_single/(fused|inverse)/(13|18)$'
+cargo bench -p plonky2_field --features fft-reference,runtime-simd --bench fft_fusion -- 'fft_single/(fused|inverse)/(13|18)$'
+```
+
 ## Lean proofs
 
 Run from the repository root with Lean 4.16.0, its bundled standard library
@@ -37,6 +68,7 @@ and Python 3. The Python command checks `CpuMerkle`, `CpuRounds` and
 `CpuSparse` in a temporary directory.
 
 ```sh
+lean plonky2/formal/CpuFft.lean
 lean plonky2/formal/CpuLanes.lean
 lean plonky2/formal/CpuMul.lean
 lean plonky2/formal/CpuMds.lean
@@ -144,8 +176,8 @@ python3 plonky2/formal/test_check_kernels.py
 python3 plonky2/formal/check_kernels.py
 ```
 
-`cpu_kernels.rs` includes the original backend files by path. Its 15
-entry points expose add, subtract, multiply, square and all supported
+`cpu_kernels.rs` includes the original backend files by path. Its 17
+entry points expose add, subtract, multiply, square, the two-output FFT add/subtract pair and all supported
 interleave block sizes using the target features in `field/src/runtime.rs`.
 On a fresh checkout the checker runs `cargo generate-lockfile` with the
 pinned toolchain before building with `--locked`. An existing workspace

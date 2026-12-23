@@ -133,6 +133,17 @@ fn floor_log2(x: usize) -> usize {
     (usize::BITS - 1 - x.leading_zeros()) as usize
 }
 
+pub(crate) trait FftPair: PackedField {
+    fn fft_pair(self, t: Self) -> (Self, Self);
+}
+
+impl<P: PackedField> FftPair for P {
+    #[inline(always)]
+    default fn fft_pair(self, t: Self) -> (Self, Self) {
+        (self + t, self - t)
+    }
+}
+
 /// `(xs[i], ys[i]) := (xs[i] + ws[i] * ys[i], xs[i] - ws[i] * ys[i])`, with the exact operation
 /// sequence of the original layer loop.
 #[inline(always)]
@@ -143,15 +154,29 @@ fn butterfly_rows<P: PackedField>(xs: &mut [P], ys: &mut [P], ws: &[P]) {
         let omega = ws[j];
         let t = omega * ys[j];
         let u = xs[j];
-        xs[j] = u + t;
-        ys[j] = u - t;
+        (xs[j], ys[j]) = u.fft_pair(t);
     }
 }
 
 /// The layers with half-size below the packing width, applied to one block. Identical to the
 /// first loop of the original kernel restricted to `block`.
 #[unroll_for_loops]
-#[inline]
+#[cfg_attr(
+    all(
+        feature = "runtime-simd",
+        target_arch = "x86_64",
+        not(feature = "cuda")
+    ),
+    inline(always)
+)]
+#[cfg_attr(
+    not(all(
+        feature = "runtime-simd",
+        target_arch = "x86_64",
+        not(feature = "cuda")
+    )),
+    inline
+)]
 fn sub_width_layers<P: PackedField>(
     block: &mut [P],
     r: usize,
@@ -166,7 +191,8 @@ fn sub_width_layers<P: PackedField>(
             for k in (0..block.len()).step_by(2) {
                 let (u, v) = block[k].interleave(block[k + 1], half_m);
                 let t = omega * v;
-                (block[k], block[k + 1]) = (u + t).interleave(u - t, half_m);
+                let (lo, hi) = u.fft_pair(t);
+                (block[k], block[k + 1]) = lo.interleave(hi, half_m);
             }
         }
     }
@@ -188,12 +214,27 @@ fn prefetch_rows<P>(ptr: *const P, rows: usize, row_stride: usize, row_len: usiz
     }
 }
 
+/// Only the active prefix must contain whole vectors. A caller may supply
+/// extra entries after the twiddles used by this layer.
+#[inline(always)]
+fn packed_roots<P: PackedField>(roots: &FftRootTable<P::Scalar>, layer: usize) -> &[P] {
+    P::pack_slice(&roots[layer][..1 << layer])
+}
+
 /// Generic FFT implementation that works with both scalar and packed inputs.
 ///
 /// `values` must already be in bit-reversed order. Unlike the original kernel, this one also
 /// performs the zero-factor fill (`values[i] = values[i & !(2^r - 1)]`) itself, so that it can be
 /// done block by block instead of as a separate pass. The fill is idempotent, so callers that
 /// already did it get the same result.
+#[cfg_attr(
+    all(
+        feature = "runtime-simd",
+        target_arch = "x86_64",
+        not(feature = "cuda")
+    ),
+    inline(always)
+)]
 pub(crate) fn fft_classic_simd<P: PackedField>(
     values: &mut [P::Scalar],
     r: usize,
@@ -228,7 +269,7 @@ pub(crate) fn fft_classic_simd<P: PackedField>(
     if fill_per_block || has_sub_width || p_start < l2_bits {
         // Set omegas[l] to root_table[l][0..2^l] but repeated (only used for l < lg_packed_width).
         let mut omegas = [P::default(); 4];
-        for (lg_half_m, omega) in omegas.iter_mut().enumerate().take(lg_packed_width) {
+        for (lg_half_m, omega) in omegas.iter_mut().enumerate().take(lg_packed_width).skip(r) {
             let half_m = 1 << lg_half_m;
             for (j, omega_j) in omega.as_slice_mut().iter_mut().enumerate() {
                 *omega_j = root_table[lg_half_m][j % half_m];
@@ -249,7 +290,7 @@ pub(crate) fn fft_classic_simd<P: PackedField>(
                 }
                 for p in p_start..l1_bits {
                     let half = 1usize << p;
-                    let omega_table = &P::pack_slice(&root_table[p + lg_packed_width][..])[..half];
+                    let omega_table = packed_roots::<P>(root_table, p + lg_packed_width);
                     for sub in block.chunks_exact_mut(2 * half) {
                         let (lo, hi) = sub.split_at_mut(half);
                         butterfly_rows(lo, hi, omega_table);
@@ -291,7 +332,22 @@ fn fill_zero_factor<F: Copy>(values: &mut [F], r: usize) {
 
 /// Apply packed layers `from..to` to `packed_values`, in passes of up to `MAX_FUSED_LAYERS`
 /// layers each.
-#[inline]
+#[cfg_attr(
+    all(
+        feature = "runtime-simd",
+        target_arch = "x86_64",
+        not(feature = "cuda")
+    ),
+    inline(always)
+)]
+#[cfg_attr(
+    not(all(
+        feature = "runtime-simd",
+        target_arch = "x86_64",
+        not(feature = "cuda")
+    )),
+    inline
+)]
 fn fused_layers<P: PackedField>(
     packed_values: &mut [P],
     from: usize,
@@ -311,7 +367,22 @@ fn fused_layers<P: PackedField>(
 }
 
 /// Apply packed layers `p0 .. p0 + g` in one pass (see the module comment above).
-#[inline]
+#[cfg_attr(
+    all(
+        feature = "runtime-simd",
+        target_arch = "x86_64",
+        not(feature = "cuda")
+    ),
+    inline(always)
+)]
+#[cfg_attr(
+    not(all(
+        feature = "runtime-simd",
+        target_arch = "x86_64",
+        not(feature = "cuda")
+    )),
+    inline
+)]
 fn fused_group<P: PackedField>(
     packed_values: &mut [P],
     p0: usize,
@@ -327,7 +398,7 @@ fn fused_group<P: PackedField>(
 
     let mut omega_tables: [&[P]; MAX_FUSED_LAYERS] = [&[]; MAX_FUSED_LAYERS];
     for (t, table) in omega_tables.iter_mut().enumerate().take(g) {
-        *table = &P::pack_slice(&root_table[p0 + t + lg_packed_width][..])[..stride << t];
+        *table = packed_roots::<P>(root_table, p0 + t + lg_packed_width);
     }
 
     #[cfg(all(feature = "fft-prefetch", target_arch = "x86_64"))]
@@ -435,6 +506,15 @@ fn fft_from_bit_reversed<F: Field>(values: &mut [F], r: usize, root_table: &FftR
     // of the original input.
     //
     // The fill is performed by `fft_classic_simd`, fused into its first pass.
+
+    #[cfg(all(
+        feature = "runtime-simd",
+        target_arch = "x86_64",
+        not(feature = "cuda")
+    ))]
+    if crate::runtime::fft::Dispatch::try_fft(values, r, lg_n, root_table) {
+        return;
+    }
 
     let lg_packed_width = log2_strict(<F as Packable>::Packing::WIDTH);
     if lg_n <= lg_packed_width {

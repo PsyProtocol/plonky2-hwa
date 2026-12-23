@@ -3,6 +3,11 @@
 
 use std::sync::OnceLock;
 
+#[cfg(not(feature = "cuda"))]
+pub(crate) mod fft;
+#[cfg(not(feature = "cuda"))]
+mod fft_pair;
+
 use crate::arch::x86_64::avx2_goldilocks_field::Avx2GoldilocksField;
 use crate::arch::x86_64::avx512_goldilocks_field::Avx512GoldilocksField;
 use crate::goldilocks_field::GoldilocksField;

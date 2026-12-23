@@ -101,6 +101,7 @@ def vector_op(op, args, old):
         "vpaddq": lambda x, y: x+y,
         "vpsubq": lambda x, y: x-y,
         "vpand": lambda x, y: x & y,
+        "vpandn": lambda x, y: (~x) & y,
         "vpandd": lambda x, y: x & y,
         "vpandq": lambda x, y: x & y,
         "vpxor": lambda x, y: x ^ y,
@@ -177,7 +178,7 @@ def execute(image, name, xs, ys):
         code, _, comment = line.split(":", 1)[1].partition("#")
         code = code.strip()
         if code == "ret":
-            require(set(stores) == ({0, 1} if name.startswith("zip") else {0}), stores.keys())
+            require(set(stores) == ({0, 1} if name.startswith(("zip", "pair")) else {0}), stores.keys())
             require((reduction is not None) == (name in CUTS), f"missing cut in {name}")
             return stores[0] + stores.get(1, []), reduction
         if code == "vzeroupper":
@@ -200,7 +201,11 @@ def execute(image, name, xs, ys):
         dst, mask = match.groups()
         values = vector_op(op, [operand(s, comment) for s in src], regs.get(dst))
         require(len(values) == width, line)
-        if mask:
+        if mask and dst.startswith("k"):
+            # Masked comparisons zero inactive predicate bits.
+            require(op == "vpcmpltuq", line)
+            values = [z.And(m, v) for m, v in zip(regs[mask], values, strict=True)]
+        elif mask:
             require(op in ("vpaddq", "vpsubq"), line)
             values = [z.If(m, v, prev) for m, v, prev in
                       zip(regs[mask], values, regs[dst], strict=True)]
@@ -303,6 +308,18 @@ def verify(image):
                 else:
                     prove(name + ".reduce", lane, actual[lane], reduction[lane])
             print(name, width, "lanes verified", flush=True)
+        name = f"pair{width}"
+        actual, _ = execute(image, name, x, y)
+        for i, (a, b) in enumerate(zip(x, y, strict=True)):
+            # Widen before applying the scalar carry/borrow corrections.
+            u, v = z.ZeroExt(1, a), z.ZeroExt(1, b)
+            total, diff = u + v, u - v
+            for _ in range(2):
+                total = z.If(z.UGE(total, 1 << 64), total - P, total)
+                diff = z.If(diff < 0, diff + P, diff)
+            prove(name, i, actual[i], z.Extract(63, 0, total))
+            prove(name, width+i, actual[width+i], z.Extract(63, 0, diff))
+        print(name, len(actual), "lanes verified", flush=True)
         for block in (1, 2, 4, 8):
             if block > width:
                 continue

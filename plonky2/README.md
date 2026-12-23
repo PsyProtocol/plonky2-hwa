@@ -5,33 +5,35 @@ Plonky2 is a SNARK implementation based on techniques from PLONK and FRI. It is 
 Plonky2 is built for speed, and features a highly efficient recursive circuit. On a Macbook Pro, recursive proofs can be generated in about 170 ms.
 
 
-## Optional CPU Merkle hashing
+## Optional CPU SIMD for FFTs and Merkle hashing
 
 Enable `plonky2/runtime-simd` on the dependency used by the prover. For a
 portable x86-64 release, keep the baseline compilation target. Global
 `-C target-cpu=native` or `-C target-feature=+avx512f` can produce instructions
 outside the guarded kernels that other machines cannot execute.
 
-* On x86-64, Goldilocks Poseidon Merkle batches select AVX-512 (8 lanes),
-  AVX2 (4 lanes), or the original scalar path. FFT and quotient packing
-  still follow the compilation target.
-* ARM, WASM and CUDA builds retain their original hash paths. The feature requires
+* On baseline x86-64, Goldilocks FFTs, IFFTs, padded FFTs and Poseidon
+  Merkle batches select AVX-512 (8 lanes), AVX2 (4 lanes), or scalar code.
+  FFTs smaller than two vectors use the original path. Explicit AVX2 and
+  AVX-512 builds retain their compile-time FFT packing and representation.
+  Extension fields and quotient packing still follow the compilation target.
+* ARM, WASM and CUDA builds retain their original FFT and hash paths. The feature requires
   `std` and is off by default.
 
 ```sh
-cargo test --release -p plonky2_field --features runtime-simd --lib runtime::
+cargo test --release -p plonky2_field --features runtime-simd --lib -- runtime:: runtime_fft::
 cargo test --release -p plonky2 --features runtime-simd --lib
 ```
 
 ### Checking prover equivalence
 
 Enable `plonky2/runtime-simd-check` on the prover to check every dispatched
-Merkle batch, including in release builds. This enables `runtime-simd` and
-recomputes each leaf and parent with the original single-input functions.
-It checks the count, order and raw Goldilocks limbs before returning the
-batch. A mismatch panics. This costs extra CPU time and is intended for
-validation. Unit tests enable these checks automatically with `runtime-simd`.
-CUDA builds exclude the dispatcher and its checks.
+transform and Merkle batch in release builds. This enables `runtime-simd`.
+It repeats the FFT butterfly stages on a scalar copy of the bit-reversed
+input and recomputes Merkle digests with the single-input functions.
+A mismatch in raw Goldilocks words panics. Use this for validation only.
+Each concurrent checked FFT needs an extra 8 bytes per input element.
+CUDA builds exclude the runtime dispatchers and their checks.
 
 * **Soundness.** For fixed circuit and verifier data, the verifier accepts
   the same proofs. It still verifies Merkle paths with the single-input

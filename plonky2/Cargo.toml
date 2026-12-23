@@ -12,10 +12,10 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
-# Optional x86-64 runtime dispatch for Poseidon Merkle batches.
+# Optional x86-64 runtime dispatch for Goldilocks FFTs and Poseidon Merkle batches.
 runtime-simd = ["std", "plonky2_field/runtime-simd"]
-# Recompute each accelerated Merkle batch with the single-input implementation.
-runtime-simd-check = ["runtime-simd"]
+# Check accelerated transforms and Merkle batches against the original implementations.
+runtime-simd-check = ["runtime-simd", "plonky2_field/runtime-simd-check"]
 default = ["gate_testing", "parallel", "rand_chacha", "std", "timing", "ts-rs", "serialize_speedy"]
 gate_testing = []
 parallel = ["hashbrown/rayon", "plonky2_maybe_rayon/parallel"]
@@ -27,7 +27,7 @@ serialize_bytemuck = ["dep:bytemuck", "plonky2_field/serialize_bytemuck"]
 ts-rs = ["dep:ts-rs", "plonky2_field/ts-rs"]
 fft-prefetch = ["plonky2_field/fft-prefetch"]
 # CUDA commitments via zeknox (needs ZEKNOX_LIB_DIR at build time; runtime switch PLONKY2_GPU=1).
-cuda = ["std"]
+cuda = ["std", "plonky2_field/cuda"]
 # Lab only: PLONKY2_GPU_FAULT=run_error|rebuild_panic for error-path tests of the CUDA backend.
 gpu-fault-injection = ["cuda"]
 # Test/benchmark only: allows PLONKY2_DETERMINISTIC_RANDOM=1 to bypass fresh ZK randomness.
