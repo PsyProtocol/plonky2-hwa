@@ -13,13 +13,14 @@ pub struct StridedConstraintConsumer<'a, P: PackedField> {
     start: *mut P::Scalar,
     end: *mut P::Scalar,
     stride: usize,
+    weight: Option<P>,
     _phantom: PhantomData<&'a mut [P::Scalar]>,
 }
 
 impl<'a, P: PackedField> StridedConstraintConsumer<'a, P> {
     pub fn new(buffer: &'a mut [P::Scalar], stride: usize, offset: usize) -> Self {
         assert!(stride >= P::WIDTH);
-        assert!(offset < stride);
+        assert!(offset <= stride - P::WIDTH);
         assert_eq!(buffer.len() % stride, 0);
         let ptr_range = buffer.as_mut_ptr_range();
         // `wrapping_add` is needed to avoid undefined behavior. Plain `add` causes UB if 'the ...
@@ -35,17 +36,35 @@ impl<'a, P: PackedField> StridedConstraintConsumer<'a, P> {
             start,
             end,
             stride,
+            weight: None,
             _phantom: PhantomData,
         }
     }
 
+    pub(super) fn accumulating(
+        buffer: &'a mut [P::Scalar],
+        stride: usize,
+        offset: usize,
+        weight: P,
+    ) -> Self {
+        let mut consumer = Self::new(buffer, stride, offset);
+        consumer.weight = Some(weight);
+        consumer
+    }
+
     /// Emit one constraint.
+    #[inline]
     pub fn one(&mut self, constraint: P) {
         if !core::ptr::eq(self.start, self.end) {
             // # Safety
             // The checks in `new` guarantee that this points to valid space.
             unsafe {
-                *self.start.cast() = constraint;
+                let dst = self.start.cast::<P>();
+                if let Some(weight) = self.weight {
+                    *dst += constraint * weight;
+                } else {
+                    *dst = constraint;
+                }
             }
             // See the comment in `new`. `wrapping_add` is needed to avoid UB if we've just
             // exhausted our buffer (and hence we're setting `self.start` to point past the end).

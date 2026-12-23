@@ -7,6 +7,7 @@ use crate::field::extension::{Extendable, FieldExtension};
 use crate::field::polynomial::{PolynomialCoeffs, PolynomialValues};
 use crate::field::types::{Field, Sample};
 use crate::gates::gate::Gate;
+use crate::gates::selectors::UNUSED_SELECTOR;
 use crate::hash::hash_types::{HashOut, RichField};
 use crate::iop::witness::{PartialWitness, WitnessWrite};
 use crate::plonk::circuit_builder::CircuitBuilder;
@@ -94,6 +95,58 @@ pub fn test_eval_fns<
 >(
     gate: G,
 ) -> Result<()> {
+    // Check both filtered paths against explicit weights for row 3. Neither
+    // the reference values nor the weights below depend on compute_filter.
+    for (n, selectors, lookups, group) in [
+        (1, 1, 0, 2..6),
+        (7, 2, 3, 2..6),
+        (32, 1, 0, 2..6),
+        (33, 2, 1, 2..6),
+        (33, 1, 0, 3..4),
+        (33, 2, 1, 3..4),
+    ] {
+        let wires = F::rand_vec(n * gate.num_wires());
+        let mut constants = F::rand_vec(n * (selectors + lookups + gate.num_constants()));
+        let index = selectors - 1;
+        let unused = F::from_canonical_usize(UNUSED_SELECTOR);
+        let column = &mut constants[index * n..(index + 1) * n];
+        column[0] = F::from_canonical_usize(3);
+        if n > 1 {
+            column[1] = F::TWO;
+            column[2] = unused;
+            column[n - 1] = unused;
+        }
+        let hash = HashOut::rand();
+        let vars = EvaluationVarsBaseBatch::new(n, &constants, &wires, &hash);
+        let mut unfiltered = vars;
+        unfiltered.remove_prefix(selectors + lookups);
+        let mut values = gate.eval_unfiltered_base_batch(unfiltered);
+        for (i, value) in values.iter_mut().enumerate() {
+            let s = constants[index * n + i % n];
+            if group.len() > 1 {
+                *value *= (F::TWO - s)
+                    * (F::from_canonical_usize(4) - s)
+                    * (F::from_canonical_usize(5) - s);
+            }
+            if selectors > 1 {
+                *value *= unused - s;
+            }
+        }
+        let filtered = gate.eval_filtered_base_batch(vars, 3, index, group.clone(), selectors, lookups);
+        ensure!(filtered == values, "selector mismatch for {} at n={n}", gate.id());
+        let mut out = F::rand_vec(n * gate.num_constraints());
+        let mut expected = out.clone();
+        for _ in 0..2 {
+            for (dst, &v) in expected.iter_mut().zip(&values) {
+                *dst += v;
+            }
+            gate.accumulate_filtered_base_batch(
+                vars, 3, index, group.clone(), selectors, lookups, &mut out,
+            );
+            ensure!(out == expected, "filtered accumulation mismatch for {} at n={n}", gate.id());
+        }
+    }
+
     // Test that `eval_unfiltered` and `eval_unfiltered_base` are coherent.
     let wires_base = F::rand_vec(gate.num_wires());
     let constants_base = F::rand_vec(gate.num_constants());

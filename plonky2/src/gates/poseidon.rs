@@ -321,6 +321,8 @@ impl<F: RichField + Extendable<D>, const D: usize> Gate<F, D> for PoseidonGate<F
         res
     }
 
+    super::accumulate::impl_accumulate!(packed, tail = Scalar);
+
     fn eval_unfiltered_circuit(
         &self,
         builder: &mut CircuitBuilder<F, D>,

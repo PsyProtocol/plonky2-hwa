@@ -10,8 +10,9 @@ use std::sync::Arc;
 use hashbrown::HashMap;
 use serde::{Serialize, Serializer};
 
-use crate::field::batch_util::batch_multiply_inplace;
+use crate::field::batch_util::{batch_add_inplace, batch_multiply_inplace};
 use crate::field::extension::{Extendable, FieldExtension};
+use crate::field::packed::PackedField;
 use crate::field::types::Field;
 use crate::gates::selectors::UNUSED_SELECTOR;
 use crate::gates::util::StridedConstraintConsumer;
@@ -184,6 +185,29 @@ pub trait Gate<F: RichField + Extendable<D>, const D: usize>: 'static + Send + S
         res_batch
     }
 
+    /// Add this gate's filtered constraints to an existing constraint-major
+    /// buffer. Preserve custom filtered evaluators on the fallback path.
+    fn accumulate_filtered_base_batch(
+        &self,
+        vars: EvaluationVarsBaseBatch<F>,
+        row: usize,
+        selector_index: usize,
+        group_range: Range<usize>,
+        num_selectors: usize,
+        num_lookup_selectors: usize,
+        out: &mut [F],
+    ) {
+        let values = self.eval_filtered_base_batch(
+            vars,
+            row,
+            selector_index,
+            group_range,
+            num_selectors,
+            num_lookup_selectors,
+        );
+        batch_add_inplace(out, &values);
+    }
+
     /// Adds this gate's filtered constraints into the `combined_gate_constraints` buffer.
     fn eval_filtered_circuit(
         &self,
@@ -323,12 +347,17 @@ pub struct PrefixedGate<F: RichField + Extendable<D>, const D: usize> {
 }
 
 /// A gate's filter designed so that it is non-zero if `s = row`.
-fn compute_filter<K: Field>(row: usize, group_range: Range<usize>, s: K, many_selector: bool) -> K {
+pub fn compute_filter<K: PackedField>(
+    row: usize,
+    group_range: Range<usize>,
+    s: K,
+    many_selector: bool,
+) -> K {
     debug_assert!(group_range.contains(&row));
     group_range
         .filter(|&i| i != row)
         .chain(many_selector.then_some(UNUSED_SELECTOR))
-        .map(|i| K::from_canonical_usize(i) - s)
+        .map(|i| K::from(K::Scalar::from_canonical_usize(i)) - s)
         .product()
 }
 

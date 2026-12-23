@@ -92,6 +92,8 @@ impl<F: RichField + Extendable<D>, const D: usize, const B: usize> Gate<F, D> fo
         self.eval_unfiltered_base_batch_packed(vars_base)
     }
 
+    super::accumulate::impl_accumulate!(packed, tail = Packed);
+
     fn eval_unfiltered_circuit(
         &self,
         builder: &mut CircuitBuilder<F, D>,

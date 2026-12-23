@@ -297,6 +297,8 @@ impl<F: RichField + Extendable<D>, const D: usize> Gate<F, D> for CosetInterpola
         yield_constr.many((evaluation_value - computed_eval).to_basefield_array());
     }
 
+    super::accumulate::impl_accumulate!(scalar);
+
     fn eval_unfiltered_circuit(
         &self,
         builder: &mut CircuitBuilder<F, D>,

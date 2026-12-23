@@ -23,6 +23,7 @@
 
 // Gates have `new` methods that return `GateRef`s.
 
+mod accumulate;
 pub mod arithmetic_base;
 pub mod arithmetic_extension;
 pub mod base_sum;
