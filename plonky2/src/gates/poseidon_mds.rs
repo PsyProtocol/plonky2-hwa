@@ -158,11 +158,8 @@ impl<F: RichField + Extendable<D> + Poseidon, const D: usize> Gate<F, D> for Pos
         vars: EvaluationVarsBase<F>,
         mut yield_constr: StridedConstraintConsumer<F>,
     ) {
-        let inputs: [_; SPONGE_WIDTH] = (0..SPONGE_WIDTH)
-            .map(|i| vars.get_local_ext(Self::wires_input(i)))
-            .collect::<Vec<_>>()
-            .try_into()
-            .unwrap();
+        let inputs: [_; SPONGE_WIDTH] =
+            core::array::from_fn(|i| vars.get_local_ext(Self::wires_input(i)));
 
         let computed_outputs = F::mds_layer_field(&inputs);
 
@@ -251,11 +248,8 @@ impl<F: RichField + Extendable<D> + Poseidon, const D: usize> SimpleGenerator<F,
         let get_local_ext =
             |wire_range| witness.get_extension_target(get_local_get_target(wire_range));
 
-        let inputs: [_; SPONGE_WIDTH] = (0..SPONGE_WIDTH)
-            .map(|i| get_local_ext(PoseidonMdsGate::<F, D>::wires_input(i)))
-            .collect::<Vec<_>>()
-            .try_into()
-            .unwrap();
+        let inputs: [_; SPONGE_WIDTH] =
+            core::array::from_fn(|i| get_local_ext(PoseidonMdsGate::<F, D>::wires_input(i)));
 
         let outputs = F::mds_layer_field(&inputs);
 

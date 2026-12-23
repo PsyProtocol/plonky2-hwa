@@ -112,18 +112,12 @@ impl<F: RichField + Extendable<D>, const D: usize> Gate<F, D> for ReducingExtens
         mut yield_constr: StridedConstraintConsumer<F>,
     ) {
         let alpha = vars.get_local_ext(Self::wires_alpha());
-        let old_acc = vars.get_local_ext(Self::wires_old_acc());
-        let coeffs = (0..self.num_coeffs)
-            .map(|i| vars.get_local_ext(Self::wires_coeff(i)))
-            .collect::<Vec<_>>();
-        let accs = (0..self.num_coeffs)
-            .map(|i| vars.get_local_ext(self.wires_accs(i)))
-            .collect::<Vec<_>>();
-
-        let mut acc = old_acc;
+        let mut acc = vars.get_local_ext(Self::wires_old_acc());
         for i in 0..self.num_coeffs {
-            yield_constr.many((acc * alpha + coeffs[i] - accs[i]).to_basefield_array());
-            acc = accs[i];
+            let coeff = vars.get_local_ext(Self::wires_coeff(i));
+            let next = vars.get_local_ext(self.wires_accs(i));
+            yield_constr.many((acc * alpha + coeff - next).to_basefield_array());
+            acc = next;
         }
     }
 

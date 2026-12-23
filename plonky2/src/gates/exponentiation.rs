@@ -216,32 +216,16 @@ impl<F: RichField + Extendable<D>, const D: usize> PackedEvaluableBase<F, D>
     ) {
         let base = vars.local_wires[self.wire_base()];
 
-        let power_bits: Vec<_> = (0..self.num_power_bits)
-            .map(|i| vars.local_wires[self.wire_power_bit(i)])
-            .collect();
-        let intermediate_values: Vec<_> = (0..self.num_power_bits)
-            .map(|i| vars.local_wires[self.wire_intermediate_value(i)])
-            .collect();
-
-        let output = vars.local_wires[self.wire_output()];
-
+        assert!(self.num_power_bits > 0);
+        let mut intermediate = P::ONES;
         for i in 0..self.num_power_bits {
-            let prev_intermediate_value = if i == 0 {
-                P::ONES
-            } else {
-                intermediate_values[i - 1].square()
-            };
-
-            // power_bits is in LE order, but we accumulate in BE order.
-            let cur_bit = power_bits[self.num_power_bits - i - 1];
-
-            let not_cur_bit = P::ONES - cur_bit;
-            let computed_intermediate_value =
-                prev_intermediate_value * (cur_bit * base + not_cur_bit);
-            yield_constr.one(computed_intermediate_value - intermediate_values[i]);
+            // Power bits are stored little-endian, but consumed most significant first.
+            let bit = vars.local_wires[self.wire_power_bit(self.num_power_bits - i - 1)];
+            let prev = if i == 0 { P::ONES } else { intermediate.square() };
+            intermediate = vars.local_wires[self.wire_intermediate_value(i)];
+            yield_constr.one(prev * (bit * base + (P::ONES - bit)) - intermediate);
         }
-
-        yield_constr.one(output - intermediate_values[self.num_power_bits - 1]);
+        yield_constr.one(vars.local_wires[self.wire_output()] - intermediate);
     }
 }
 

@@ -620,25 +620,28 @@ impl<F: RichField + Extendable<D> + Poseidon, const D: usize> SimpleGenerator<F,
             column,
         };
 
-        let mut state = (0..SPONGE_WIDTH)
-            .map(|i| witness.get_wire(local_wire(PoseidonGate::<F, D>::wire_input(i))))
-            .collect::<Vec<_>>();
+        let mut state: [F; SPONGE_WIDTH] = core::array::from_fn(|i| {
+            witness.get_wire(local_wire(PoseidonGate::<F, D>::wire_input(i)))
+        });
+        let swap = witness.get_wire(local_wire(PoseidonGate::<F, D>::WIRE_SWAP));
+        debug_assert!(swap == F::ZERO || swap == F::ONE);
 
-        let swap_value = witness.get_wire(local_wire(PoseidonGate::<F, D>::WIRE_SWAP));
-        debug_assert!(swap_value == F::ZERO || swap_value == F::ONE);
-
+        // Only the witness has a boolean selector. At LDE points the gate
+        // must still evaluate the full polynomial for arbitrary field values.
         for i in 0..4 {
-            let delta_i = swap_value * (state[i + 4] - state[i]);
-            out_buffer.set_wire(local_wire(PoseidonGate::<F, D>::wire_delta(i)), delta_i)?;
+            let delta = if swap == F::ONE {
+                let diff = state[i + 4] - state[i];
+                state.swap(i, i + 4);
+                diff
+            } else if swap == F::ZERO {
+                F::ZERO
+            } else {
+                // Preserve the original witness for invalid inputs in release builds.
+                swap * (state[i + 4] - state[i])
+            };
+            out_buffer.set_wire(local_wire(PoseidonGate::<F, D>::wire_delta(i)), delta)?;
         }
 
-        if swap_value == F::ONE {
-            for i in 0..4 {
-                state.swap(i, 4 + i);
-            }
-        }
-
-        let mut state: [F; SPONGE_WIDTH] = state.try_into().unwrap();
         let mut round_ctr = 0;
         // The state is in the base field, so the base-field layers apply (the `_field` variants
         // are for extension elements and multiply in full width); the values are the same.
@@ -980,6 +983,13 @@ mod tests {
             }
             let witness =
                 generate_partial_witness(inputs, &circuit.prover_only, &circuit.common).unwrap();
+            for i in 0..4 {
+                let delta = witness.get_wire(Wire {
+                    row: gate_row,
+                    column: G::wire_delta(i),
+                });
+                assert_eq!(delta, swap * F::from_canonical_usize(4));
+            }
             rows.push(
                 (0..gate.num_wires())
                     .map(|column| {

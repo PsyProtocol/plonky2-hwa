@@ -306,37 +306,42 @@ impl<F: RichField + Extendable<D>, const D: usize> PackedEvaluableBase<F, D>
         vars: EvaluationVarsBasePacked<P>,
         mut yield_constr: StridedConstraintConsumer<P>,
     ) {
-        for copy in 0..self.num_copies {
-            let access_index = vars.local_wires[self.wire_access_index(copy)];
-            let mut list_items = (0..self.vec_size())
-                .map(|i| vars.local_wires[self.wire_list_item(i, copy)])
-                .collect::<Vec<_>>();
-            let claimed_element = vars.local_wires[self.wire_claimed_element(copy)];
-            let bits = (0..self.bits)
-                .map(|i| vars.local_wires[self.wire_bit(i, copy)])
-                .collect::<Vec<_>>();
+        // Each round overwrites the already-consumed prefix. Reuse this
+        // storage for every copy, including nonstandard, wider gates.
+        const STACK_ITEMS: usize = 32;
+        let len = if self.num_copies == 0 { 0 } else { self.vec_size() };
+        let mut stack = [P::ZEROS; STACK_ITEMS];
+        let mut heap;
+        let items = if len <= STACK_ITEMS {
+            &mut stack[..len]
+        } else {
+            heap = vec![P::ZEROS; len];
+            &mut heap[..]
+        };
 
-            // Assert that each bit wire value is indeed boolean.
-            for &b in &bits {
+        for copy in 0..self.num_copies {
+            let bit = |i| vars.local_wires[self.wire_bit(i, copy)];
+            for i in 0..self.bits {
+                let b = bit(i);
                 yield_constr.one(b * (b - F::ONE));
             }
+            let index = (0..self.bits).rev().fold(P::ZEROS, |acc, i| acc + acc + bit(i));
+            yield_constr.one(index - vars.local_wires[self.wire_access_index(copy)]);
 
-            // Assert that the binary decomposition was correct.
-            let reconstructed_index = bits.iter().rev().fold(P::ZEROS, |acc, &b| acc + acc + b);
-            yield_constr.one(reconstructed_index - access_index);
-
-            // Repeatedly fold the list, selecting the left or right item from each pair based on
-            // the corresponding bit.
-            for b in bits {
-                list_items = list_items
-                    .iter()
-                    .tuples()
-                    .map(|(&x, &y)| x + b * (y - x))
-                    .collect()
+            for (i, item) in items.iter_mut().enumerate() {
+                *item = vars.local_wires[self.wire_list_item(i, copy)];
             }
-
-            debug_assert_eq!(list_items.len(), 1);
-            yield_constr.one(list_items[0] - claimed_element);
+            let mut remaining = len;
+            for i in 0..self.bits {
+                let b = bit(i);
+                remaining /= 2;
+                for j in 0..remaining {
+                    let x = items[2 * j];
+                    let y = items[2 * j + 1];
+                    items[j] = x + b * (y - x);
+                }
+            }
+            yield_constr.one(items[0] - vars.local_wires[self.wire_claimed_element(copy)]);
         }
         yield_constr.many(
             (0..self.num_extra_constants)
@@ -445,6 +450,36 @@ mod tests {
         type C = PoseidonGoldilocksConfig;
         type F = <C as GenericConfig<D>>::F;
         test_eval_fns::<F, C, _, D>(RandomAccessGate::new(4, 4, 1))
+    }
+
+    #[test]
+    fn packed_folds_match_extension_evaluation() {
+        type F = GoldilocksField;
+        type E = <F as Extendable<2>>::Extension;
+        let hash = HashOut::rand();
+        let n = 17;
+        // A singleton, several stack sizes, the stack limit and the heap fallback.
+        for bits in [0, 1, 4, 5, 6] {
+            let gate = RandomAccessGate::<F, 2>::new(2, bits, 1);
+            let wires = F::rand_vec(n * gate.num_wires());
+            let constants = F::rand_vec(n * gate.num_constants());
+            let batch = EvaluationVarsBaseBatch::new(n, &constants, &wires, &hash);
+            let actual = gate.eval_unfiltered_base_batch(batch);
+            for i in 0..n {
+                let row = |values: &[F]| {
+                    values[i..].iter().step_by(n).copied().map(E::from).collect::<Vec<_>>()
+                };
+                let expected = gate.eval_unfiltered(EvaluationVars {
+                    local_wires: &row(&wires),
+                    local_constants: &row(&constants),
+                    public_inputs_hash: &hash,
+                });
+                assert_eq!(expected.len(), gate.num_constraints());
+                for (j, expected) in expected.into_iter().enumerate() {
+                    assert_eq!(E::from(actual[j * n + i]), expected, "bits={bits}, i={i}, j={j}");
+                }
+            }
+        }
     }
 
     #[test]
