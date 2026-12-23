@@ -809,3 +809,292 @@ fn fault_injection_rebuild_panic_device_leaf_child() {
         after.pool_size,
     );
 }
+
+#[cfg(feature = "gpu-fault-injection")]
+#[test]
+fn fault_injection_oom_after_d2h_coeffs_restages_input() {
+    let Some(mode) = resolve_gpu_mode_for_parent() else {
+        eprintln!("skipping GPU fault-injection test (oom_after_d2h_coeffs): no GPU visible and PSY_REQUIRE_GPU!=1");
+        return;
+    };
+    let stdout = run_isolated_gpu_child_with_env(
+        "fault_injection_oom_after_d2h_coeffs_child",
+        &mode,
+        &[
+            ("PLONKY2_GPU", "full"),
+            ("PLONKY2_GPU_DEVICE_LEAVES", "0"),
+            ("PLONKY2_GPU_FAULT", "oom_after_d2h_coeffs"),
+            ("PLONKY2_GPU_FAULT_COUNT", "1"),
+            ("PLONKY2_GPU_FAULT_DEFER_ARM", "1"),
+        ],
+        &[
+            "PLONKY2_GPU_MERKLE",
+            "PLONKY2_GPU_LDE",
+            "PLONKY2_GPU_LEAF_LEASE",
+            "PLONKY2_GPU_DEVICE_DIGESTS",
+            "PLONKY2_GPU_FAULT_RESTAGE_FAIL",
+        ],
+    );
+    assert!(
+        stdout.contains("[FAULT_HIT] kind=oom_after_d2h_coeffs "),
+        "missing [FAULT_HIT] line in child stdout"
+    );
+}
+
+#[cfg(feature = "gpu-fault-injection")]
+#[test]
+fn fault_injection_oom_after_d2h_coeffs_device_leaves_restages_input() {
+    let Some(mode) = resolve_gpu_mode_for_parent() else {
+        eprintln!("skipping GPU fault-injection test (oom_after_d2h_coeffs device-leaves): no GPU visible and PSY_REQUIRE_GPU!=1");
+        return;
+    };
+    let stdout = run_isolated_gpu_child_with_env(
+        "fault_injection_oom_after_d2h_coeffs_child",
+        &mode,
+        &[
+            ("PLONKY2_GPU", "full"),
+            ("PLONKY2_GPU_DEVICE_LEAVES", "1"),
+            ("PLONKY2_GPU_DEVICE_DIGESTS", "0"),
+            ("PLONKY2_GPU_FAULT", "oom_after_d2h_coeffs"),
+            ("PLONKY2_GPU_FAULT_COUNT", "1"),
+            ("PLONKY2_GPU_FAULT_DEFER_ARM", "1"),
+        ],
+        &[
+            "PLONKY2_GPU_MERKLE",
+            "PLONKY2_GPU_LDE",
+            "PLONKY2_GPU_LEAF_LEASE",
+            "PLONKY2_GPU_FAULT_RESTAGE_FAIL",
+        ],
+    );
+    assert!(
+        stdout.contains("[FAULT_HIT] kind=oom_after_d2h_coeffs "),
+        "missing [FAULT_HIT] line in child stdout"
+    );
+}
+
+#[cfg(feature = "gpu-fault-injection")]
+#[test]
+fn fault_injection_oom_after_d2h_coeffs_child() {
+    if std::env::var("PLONKY2_GPU_PIPELINE_CHILD").ok().as_deref() != Some("fault_injection_oom_after_d2h_coeffs_child") {
+        return;
+    }
+
+    let (data, inputs) = build_poseidon_circuit(false, 80);
+    let before = plonky2::gpu::stats();
+    plonky2::gpu::arm_fault_injection();
+
+    let mut pw = PartialWitness::new();
+    for (i, &t) in inputs.iter().enumerate() {
+        pw.set_target(t, F::from_canonical_u64(31 + i as u64)).unwrap();
+    }
+    let proof = data.prove(pw).expect("OOM retry after D2H coefficients must re-stage input and succeed");
+    data.verify(proof).expect("proof produced after OOM retry must verify cleanly");
+
+    let expect_device_leaves = std::env::var("PLONKY2_GPU_DEVICE_LEAVES").ok().as_deref() == Some("1");
+    let fi = plonky2::gpu::fault_injection_stats();
+    let after = plonky2::gpu::stats();
+    let device_leaf_delta = after.device_leaf_commits - before.device_leaf_commits;
+    assert_eq!(fi.oom_after_d2h_coeffs_hits, 1, "expected OOM after D2H coefficients hit");
+    assert_eq!(fi.oom_restage_error_hits, 0);
+    if expect_device_leaves {
+        assert!(
+            device_leaf_delta > 0,
+            "expected device_leaf_commits delta > 0 in device-leaves mode, got {device_leaf_delta}"
+        );
+        assert_eq!(
+            fi.oom_after_d2h_coeffs_device_leaves_hits, 1,
+            "expected OOM fault hit while device_leaves mode was active"
+        );
+    } else {
+        assert_eq!(
+            device_leaf_delta, 0,
+            "expected device_leaf_commits delta == 0 in host-leaves mode, got {device_leaf_delta}"
+        );
+        assert_eq!(
+            fi.oom_after_d2h_coeffs_device_leaves_hits, 0,
+            "expected zero device_leaves fault hits in host-leaves mode"
+        );
+    }
+    assert_eq!(after.oom_retries, before.oom_retries + 1);
+    assert_eq!(after.oom_fallbacks, before.oom_fallbacks);
+    assert!(after.gpu_commits >= before.gpu_commits + 3);
+    assert_eq!(after.gpu_errors, 0);
+    assert_eq!(after.quarantined, 0);
+    assert_eq!(after.pool_free, after.pool_size);
+
+    println!(
+        "[FAULT_HIT] kind=oom_after_d2h_coeffs mode={} hits={} device_leaves_hits={} oom_retries={} oom_fallbacks={} device_leaf_commits={} gpu_commits={} gpu_errors={} quarantined={} pool_free={}/{} verify=ok",
+        if expect_device_leaves { "device_leaves" } else { "host_leaves" },
+        fi.oom_after_d2h_coeffs_hits,
+        fi.oom_after_d2h_coeffs_device_leaves_hits,
+        after.oom_retries - before.oom_retries,
+        after.oom_fallbacks - before.oom_fallbacks,
+        device_leaf_delta,
+        after.gpu_commits - before.gpu_commits,
+        after.gpu_errors,
+        after.quarantined,
+        after.pool_free,
+        after.pool_size,
+    );
+}
+
+#[cfg(feature = "gpu-fault-injection")]
+#[test]
+fn fault_injection_oom_after_d2h_coeffs_host_values_matches_reference() {
+    let Some(mode) = resolve_gpu_mode_for_parent() else {
+        eprintln!("skipping GPU fault-injection test (oom_after_d2h_coeffs host-values): no GPU visible and PSY_REQUIRE_GPU!=1");
+        return;
+    };
+    let stdout = run_isolated_gpu_child_with_env(
+        "fault_injection_oom_after_d2h_coeffs_host_values_child",
+        &mode,
+        &[
+            ("PLONKY2_GPU", "full"),
+            ("PLONKY2_GPU_DEVICE_LEAVES", "0"),
+            ("PLONKY2_GPU_FAULT", "oom_after_d2h_coeffs"),
+            ("PLONKY2_GPU_FAULT_COUNT", "1"),
+            ("PLONKY2_GPU_FAULT_DEFER_ARM", "1"),
+        ],
+        &[
+            "PLONKY2_GPU_MERKLE",
+            "PLONKY2_GPU_LDE",
+            "PLONKY2_GPU_LEAF_LEASE",
+            "PLONKY2_GPU_DEVICE_DIGESTS",
+            "PLONKY2_GPU_FAULT_RESTAGE_FAIL",
+        ],
+    );
+    assert!(
+        stdout.contains("[FAULT_HIT] kind=oom_after_d2h_coeffs_host_values "),
+        "missing [FAULT_HIT] line in child stdout"
+    );
+}
+
+#[cfg(feature = "gpu-fault-injection")]
+#[test]
+fn fault_injection_oom_after_d2h_coeffs_host_values_child() {
+    if std::env::var("PLONKY2_GPU_PIPELINE_CHILD").ok().as_deref()
+        != Some("fault_injection_oom_after_d2h_coeffs_host_values_child")
+    {
+        return;
+    }
+
+    use plonky2::fri::oracle::PolynomialBatch;
+    use plonky2::field::polynomial::PolynomialValues;
+
+    let lg_n = 12usize;
+    let n = 1usize << lg_n;
+    let cols = 16usize;
+    let rate_bits = 3usize;
+    let cap_height = 4usize;
+
+    let values: Vec<PolynomialValues<F>> = (0..cols)
+        .map(|col| {
+            PolynomialValues::new(
+                (0..n)
+                    .map(|row| F::from_canonical_u64(((col as u64 + 1) * 1_000_003 + row as u64 * 97 + 17) % 1_000_000_007))
+                    .collect(),
+            )
+        })
+        .collect();
+
+    // Baseline commitment with fault injection still disarmed.
+    let expected = PolynomialBatch::<F, C, D>::from_values(values.clone(), rate_bits, false, cap_height, &mut Default::default(), None)
+        .expect("baseline HostValues commitment must succeed");
+
+    let before = plonky2::gpu::stats();
+    plonky2::gpu::arm_fault_injection();
+    let retried = PolynomialBatch::<F, C, D>::from_values(values, rate_bits, false, cap_height, &mut Default::default(), None)
+        .expect("OOM retry on HostValues commitment must succeed");
+
+    let fi = plonky2::gpu::fault_injection_stats();
+    let after = plonky2::gpu::stats();
+    assert_eq!(fi.oom_after_d2h_coeffs_hits, 1);
+    assert_eq!(fi.oom_restage_error_hits, 0);
+    assert_eq!(after.oom_retries, before.oom_retries + 1);
+    assert_eq!(after.oom_fallbacks, before.oom_fallbacks);
+    assert_eq!(after.gpu_commits, before.gpu_commits + 1);
+    assert_eq!(after.gpu_errors, 0);
+    assert_eq!(after.quarantined, 0);
+    assert_eq!(retried.merkle_tree.cap, expected.merkle_tree.cap, "Merkle cap after HostValues OOM retry must match baseline");
+    assert_eq!(retried.polynomials, expected.polynomials, "Interpolated coefficients after HostValues OOM retry must match baseline");
+
+    println!(
+        "[FAULT_HIT] kind=oom_after_d2h_coeffs_host_values hits={} oom_retries={} oom_fallbacks={} gpu_commits={} cap_eq=true coeffs_eq=true",
+        fi.oom_after_d2h_coeffs_hits,
+        after.oom_retries - before.oom_retries,
+        after.oom_fallbacks - before.oom_fallbacks,
+        after.gpu_commits - before.gpu_commits,
+    );
+}
+
+#[cfg(feature = "gpu-fault-injection")]
+#[test]
+fn fault_injection_oom_restage_error_falls_back_to_cpu() {
+    let Some(mode) = resolve_gpu_mode_for_parent() else {
+        eprintln!("skipping GPU fault-injection test (oom_restage_error): no GPU visible and PSY_REQUIRE_GPU!=1");
+        return;
+    };
+    let stdout = run_isolated_gpu_child_with_env(
+        "fault_injection_oom_restage_error_child",
+        &mode,
+        &[
+            ("PLONKY2_GPU", "full"),
+            ("PLONKY2_GPU_DEVICE_LEAVES", "0"),
+            ("PLONKY2_GPU_FAULT", "oom_after_d2h_coeffs"),
+            ("PLONKY2_GPU_FAULT_COUNT", "1"),
+            ("PLONKY2_GPU_FAULT_RESTAGE_FAIL", "1"),
+            ("PLONKY2_GPU_FAULT_DEFER_ARM", "1"),
+        ],
+        &[
+            "PLONKY2_GPU_MERKLE",
+            "PLONKY2_GPU_LDE",
+            "PLONKY2_GPU_LEAF_LEASE",
+            "PLONKY2_GPU_DEFER_COEFFS",
+        ],
+    );
+    assert!(
+        stdout.contains("[FAULT_HIT] kind=oom_restage_error "),
+        "missing [FAULT_HIT] line in child stdout"
+    );
+}
+
+#[cfg(feature = "gpu-fault-injection")]
+#[test]
+fn fault_injection_oom_restage_error_child() {
+    if std::env::var("PLONKY2_GPU_PIPELINE_CHILD").ok().as_deref() != Some("fault_injection_oom_restage_error_child") {
+        return;
+    }
+
+    let (data, inputs) = build_poseidon_circuit(false, 80);
+    let before = plonky2::gpu::stats();
+    plonky2::gpu::arm_fault_injection();
+
+    let mut pw = PartialWitness::new();
+    for (i, &t) in inputs.iter().enumerate() {
+        pw.set_target(t, F::from_canonical_u64(53 + i as u64)).unwrap();
+    }
+    let proof = data.prove(pw).expect("restage OOM must safely fall back to CPU");
+    data.verify(proof).expect("CPU fallback proof after restage OOM must verify");
+
+    let fi = plonky2::gpu::fault_injection_stats();
+    let after = plonky2::gpu::stats();
+    assert_eq!(fi.oom_after_d2h_coeffs_hits, 1);
+    assert_eq!(fi.oom_restage_error_hits, 1);
+    assert_eq!(after.oom_retries, before.oom_retries, "must not retry GPU run when restage fails");
+    assert_eq!(after.oom_fallbacks, before.oom_fallbacks + 1);
+    assert_eq!(after.gpu_errors, 0);
+    assert_eq!(after.quarantined, 0);
+    assert_eq!(after.pool_free, after.pool_size);
+
+    println!(
+        "[FAULT_HIT] kind=oom_restage_error hits={} restage_hits={} oom_retries={} oom_fallbacks={} gpu_errors={} quarantined={} pool_free={}/{} verify=ok",
+        fi.oom_after_d2h_coeffs_hits,
+        fi.oom_restage_error_hits,
+        after.oom_retries - before.oom_retries,
+        after.oom_fallbacks - before.oom_fallbacks,
+        after.gpu_errors,
+        after.quarantined,
+        after.pool_free,
+        after.pool_size,
+    );
+}

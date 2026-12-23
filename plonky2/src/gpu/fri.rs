@@ -292,7 +292,7 @@ pub(crate) fn final_poly<F: RichField + Extendable<D>, C: GenericConfig<D, F = F
     });
     let run_out = match result {
         Ok(v) => v,
-        Err(e) if e.contains("out of memory") => {
+        Err(e) if e.is_oom() => {
             unsafe { ffi::cudaGetLastError() };
             log::warn!("plonky2 GPU FRI: out of device memory, this final polynomial on the CPU");
             return None;

@@ -186,7 +186,72 @@ mod ffi {
     pub const D2H: i32 = 2;
 }
 
-type GpuResult<T> = Result<T, String>;
+pub(crate) const CUDA_ERROR_MEMORY_ALLOCATION: i32 = 2;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GpuError {
+    is_oom: bool,
+    message: String,
+}
+
+impl GpuError {
+    pub(crate) fn from_cuda_code(code: i32, message: String) -> Self {
+        Self {
+            is_oom: code == CUDA_ERROR_MEMORY_ALLOCATION,
+            message,
+        }
+    }
+
+    pub(crate) fn from_zeknox_code(code: i32, message: String) -> Self {
+        // zeknox `CUDA_OK(expr)` throws `cuda_error{-code, str}` while direct
+        // `RustError{cudaErrorMemoryAllocation}` returns `+code`.
+        Self {
+            is_oom: code == CUDA_ERROR_MEMORY_ALLOCATION || code == -CUDA_ERROR_MEMORY_ALLOCATION,
+            message,
+        }
+    }
+
+    pub(crate) fn fatal(message: impl Into<String>) -> Self {
+        Self {
+            is_oom: false,
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn is_oom(&self) -> bool {
+        self.is_oom
+    }
+
+    pub(crate) fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl core::fmt::Display for GpuError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl From<String> for GpuError {
+    fn from(message: String) -> Self {
+        Self::fatal(message)
+    }
+}
+
+impl From<&str> for GpuError {
+    fn from(message: &str) -> Self {
+        Self::fatal(message)
+    }
+}
+
+impl From<GpuError> for String {
+    fn from(error: GpuError) -> Self {
+        error.message
+    }
+}
+
+type GpuResult<T> = Result<T, GpuError>;
 
 /// `PLONKY2_GPU_MERKLE=zeknox`: build commitment Merkle trees with zeknox's kernels (heap layout,
 /// reordered afterwards) instead of `plonky2_merkle` (about 1.9x faster, same digests).
@@ -451,7 +516,7 @@ fn cuda(code: i32, what: &str) -> GpuResult<()> {
         return Ok(());
     }
     let msg = unsafe { CStr::from_ptr(ffi::cudaGetErrorString(code)) }.to_string_lossy();
-    Err(format!("{what}: CUDA error {code}: {msg}"))
+    Err(GpuError::from_cuda_code(code, format!("{what}: CUDA error {code}: {msg}")))
 }
 
 fn zeknox(err: ffi::RustError, what: &str) -> GpuResult<()> {
@@ -465,7 +530,7 @@ fn zeknox(err: ffi::RustError, what: &str) -> GpuResult<()> {
         unsafe { libc_free(err.message as *mut c_void) };
         m
     };
-    Err(format!("{what}: zeknox error {}: {msg}", err.code))
+    Err(GpuError::from_zeknox_code(err.code, format!("{what}: zeknox error {}: {msg}", err.code)))
 }
 
 extern "C" {
@@ -474,7 +539,10 @@ extern "C" {
 }
 
 /// Lab-only fault injection (feature `gpu-fault-injection`): `PLONKY2_GPU_FAULT` selects
-/// `run_error`, `d2h_inflight_error`, `d2h_inflight_sync_fail`, or `rebuild_panic`.
+/// `run_error`, `d2h_inflight_error`, `d2h_inflight_sync_fail`, `rebuild_panic`, or
+/// `oom_after_d2h_coeffs`. Setting `PLONKY2_GPU_FAULT_RESTAGE_FAIL=1` alongside
+/// `oom_after_d2h_coeffs` also injects an OOM error during the retry input re-stage
+/// (`oom_restage_error_hits`).
 /// `PLONKY2_GPU_FAULT_COUNT` (default 1) limits how many times `inject()` fires.
 #[cfg(feature = "gpu-fault-injection")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -484,6 +552,9 @@ pub struct FaultInjectionStats {
     pub d2h_inflight_sync_fail_hits: u64,
     pub sync_fail_confirm_hits: u64,
     pub rebuild_panic_hits: u64,
+    pub oom_after_d2h_coeffs_hits: u64,
+    pub oom_after_d2h_coeffs_device_leaves_hits: u64,
+    pub oom_restage_error_hits: u64,
     pub pool_wait_hits: u64,
     pub quarantined_output_sets: u64,
     pub quarantined_lanes: u64,
@@ -504,6 +575,9 @@ mod fault_injection {
     pub static D2H_INFLIGHT_SYNC_FAIL_HITS: AtomicU64 = AtomicU64::new(0);
     pub static SYNC_FAIL_CONFIRM_HITS: AtomicU64 = AtomicU64::new(0);
     pub static REBUILD_PANIC_HITS: AtomicU64 = AtomicU64::new(0);
+    pub static OOM_AFTER_D2H_COEFFS_HITS: AtomicU64 = AtomicU64::new(0);
+    pub static OOM_AFTER_D2H_COEFFS_DEVICE_LEAVES_HITS: AtomicU64 = AtomicU64::new(0);
+    pub static OOM_RESTAGE_ERROR_HITS: AtomicU64 = AtomicU64::new(0);
     pub static POOL_WAIT_HITS: AtomicU64 = AtomicU64::new(0);
     pub static QUARANTINED_OUTPUT_SETS: AtomicU64 = AtomicU64::new(0);
     pub static QUARANTINED_LANES: AtomicU64 = AtomicU64::new(0);
@@ -540,6 +614,12 @@ mod fault_injection {
             }
             "rebuild_panic" => {
                 REBUILD_PANIC_HITS.fetch_add(1, Ordering::SeqCst);
+            }
+            "oom_after_d2h_coeffs" => {
+                OOM_AFTER_D2H_COEFFS_HITS.fetch_add(1, Ordering::SeqCst);
+            }
+            "oom_restage_error" => {
+                OOM_RESTAGE_ERROR_HITS.fetch_add(1, Ordering::SeqCst);
             }
             _ => {}
         }
@@ -598,6 +678,9 @@ pub fn fault_injection_stats() -> FaultInjectionStats {
         d2h_inflight_sync_fail_hits: fault_injection::D2H_INFLIGHT_SYNC_FAIL_HITS.load(Ordering::SeqCst),
         sync_fail_confirm_hits: fault_injection::SYNC_FAIL_CONFIRM_HITS.load(Ordering::SeqCst),
         rebuild_panic_hits: fault_injection::REBUILD_PANIC_HITS.load(Ordering::SeqCst),
+        oom_after_d2h_coeffs_hits: fault_injection::OOM_AFTER_D2H_COEFFS_HITS.load(Ordering::SeqCst),
+        oom_after_d2h_coeffs_device_leaves_hits: fault_injection::OOM_AFTER_D2H_COEFFS_DEVICE_LEAVES_HITS.load(Ordering::SeqCst),
+        oom_restage_error_hits: fault_injection::OOM_RESTAGE_ERROR_HITS.load(Ordering::SeqCst),
         pool_wait_hits: fault_injection::POOL_WAIT_HITS.load(Ordering::SeqCst),
         quarantined_output_sets: fault_injection::QUARANTINED_OUTPUT_SETS.load(Ordering::SeqCst),
         quarantined_lanes: fault_injection::QUARANTINED_LANES.load(Ordering::SeqCst),
@@ -1423,7 +1506,7 @@ pub(crate) fn record_resident_buf(ptr: usize, bytes: usize, cols: usize, lg_rows
 /// Downloads deferred host polynomial coefficients kept in VRAM under `coeff_role`.
 pub(crate) fn download_kept_coeffs<F: RichField>(coeff_role: u8, lg_n: usize) -> GpuResult<Vec<PolynomialCoeffs<F>>> {
     if TypeId::of::<F>() != TypeId::of::<GoldilocksField>() {
-        return Err(format!("unsupported field for deferred VRAM coeffs (role={coeff_role}, lg_n={lg_n})"));
+        return Err(GpuError::fatal(format!("unsupported field for deferred VRAM coeffs (role={coeff_role}, lg_n={lg_n})")));
     }
     let res = kept_by_role(coeff_role, lg_n)
         .ok_or_else(|| format!("missing deferred VRAM coeffs (role={coeff_role}, lg_n={lg_n})"))?;
@@ -2449,6 +2532,44 @@ pub(crate) fn try_commit_device_coeffs<F: RichField, H: Hasher<F>>(
     }
 }
 
+fn release_oom_caches(b: &Backend, held: &mut HeldLane) {
+    match held {
+        HeldLane::Main { guard } => {
+            let s = guard.as_mut().expect("held");
+            quotient::release_device_caches(&mut s.q);
+        }
+        HeldLane::Extra { .. } => {
+            quotient::release_device_caches(&mut b.state.lock().unwrap_or_else(|e| e.into_inner()).q);
+        }
+    }
+    clear_rep_map_cache();
+}
+
+fn restage_host_input_for_oom_retry<F: RichField>(
+    set: &mut OutputSet,
+    pre_canon: bool,
+    values_in: bool,
+    input: &PolynomialCommitInput<'_, F>,
+    cols: usize,
+    lg_n: usize,
+    rate_bits: usize,
+) -> GpuResult<bool> {
+    if !(pre_canon && values_in) {
+        return Ok(pre_canon);
+    }
+    #[cfg(feature = "gpu-fault-injection")]
+    if fault_injection::is_armed()
+        && std::env::var("PLONKY2_GPU_FAULT_RESTAGE_FAIL").ok().as_deref() == Some("1")
+    {
+        fault_injection::record_hit("oom_restage_error");
+        return Err(GpuError::from_cuda_code(
+            CUDA_ERROR_MEMORY_ALLOCATION,
+            "injected input restage failure".to_string(),
+        ));
+    }
+    range("gpu:restage", || stage_host_input(set, input, cols, lg_n, rate_bits))
+}
+
 /// Commits to `input` on the GPU.
 #[allow(clippy::type_complexity)]
 fn commit_input<F: RichField, H: Hasher<F>>(
@@ -2503,40 +2624,28 @@ fn commit_input<F: RichField, H: Hasher<F>>(
     let buf_wait = buf_wait_start.elapsed().as_secs_f64();
 
     // 1b. Stage host inputs into the set's pinned staging outside the GPU lock when applicable.
-    let pre_canon = match &input {
-        PolynomialCommitInput::HostCoeffs(columns) | PolynomialCommitInput::HostValues(columns) if canon_outside_lock() => {
-            let set = out.set.as_mut().expect("claimed");
-            match canonicalize_into(&mut set.input, columns, own_lde(lg_n, rate_bits)) {
-                Ok(()) => true,
-                Err(e) => {
-                    fail_backend(b);
-                    drop(out);
-                    drop(lease);
-                    drop(kept);
-                    GPU_ERRORS.fetch_add(1, Ordering::Relaxed);
-                    log::error!("plonky2 GPU staging failed, falling back to CPU for the rest of the process: {e}");
-                    return Err("gpu_error");
-                }
-            }
+    let pre_canon = match stage_host_input(
+        out.set.as_mut().expect("claimed"),
+        &input,
+        cols,
+        lg_n,
+        rate_bits,
+    ) {
+        Ok(staged) => staged,
+        Err(e) => {
+            let label = if matches!(input, PolynomialCommitInput::PartitionWitness { .. }) {
+                "witness staging"
+            } else {
+                "staging"
+            };
+            fail_backend(b);
+            drop(out);
+            drop(lease);
+            drop(kept);
+            GPU_ERRORS.fetch_add(1, Ordering::Relaxed);
+            log::error!("plonky2 GPU {label} failed, falling back to CPU for the rest of the process: {e}");
+            return Err("gpu_error");
         }
-        PolynomialCommitInput::PartitionWitness { witness, pin } => {
-            let set = out.set.as_mut().expect("claimed");
-            // Ensure at least `cols * n` capacity BEFORE packing so a subsequent non-deferred
-            // `out.input.ensure(cols * n)` in `run()` never reallocates and discards packed values.
-            match pack_unique_into(&mut set.input, witness, &pin.unique_reps, cols * n) {
-                Ok(()) => true,
-                Err(e) => {
-                    fail_backend(b);
-                    drop(out);
-                    drop(lease);
-                    drop(kept);
-                    GPU_ERRORS.fetch_add(1, Ordering::Relaxed);
-                    log::error!("plonky2 GPU witness staging failed, falling back to CPU for the rest of the process: {e}");
-                    return Err("gpu_error");
-                }
-            }
-        }
-        _ => false,
     };
 
     // 2. A lane (lane 0 under the GPU lock for large or zeknox commitments): upload, kernels,
@@ -2557,28 +2666,48 @@ fn commit_input<F: RichField, H: Hasher<F>>(
     // `confirm_device_idle_after_error` twice for the same failure.
     let mut idle_checked: Option<bool> = None;
     // Out of device memory while growing buffers: confirm device idle while keeping the lane
-    // held, drop quotient/rep-map caches, and try once more.
-    if let Err(ref e) = result {
-        if e.contains("out of memory") {
-            let idle = confirm_device_idle_after_error();
-            if idle {
-                unsafe { ffi::cudaGetLastError() };
-                match &mut held {
-                    HeldLane::Main { guard } => {
-                        let s = guard.as_mut().expect("held");
-                        quotient::release_device_caches(&mut s.q);
-                    }
-                    HeldLane::Extra { .. } => {
-                        quotient::release_device_caches(&mut b.state.lock().unwrap_or_else(|e| e.into_inner()).q);
-                    }
+    // held, drop quotient/rep-map caches, re-stage overwritten host input, and try once more.
+    if result.as_ref().is_err_and(GpuError::is_oom) {
+        let idle = confirm_device_idle_after_error();
+        if !idle {
+            idle_checked = Some(false);
+        } else {
+            unsafe { ffi::cudaGetLastError() };
+            release_oom_caches(b, &mut held);
+            // D2H coefficients write into `out.set.input` for `values_in` commitments, so the
+            // failed attempt may have overwritten the staged evaluations/witness before OOM.
+            match restage_host_input_for_oom_retry(
+                out.set.as_mut().expect("claimed"),
+                pre_canon,
+                values_in,
+                &input,
+                cols,
+                lg_n,
+                rate_bits,
+            ) {
+                Ok(retry_pre_canon) => {
+                    OOM_RETRIES.fetch_add(1, Ordering::Relaxed);
+                    result = range("gpu:device", || {
+                        run(
+                            held.lane(),
+                            out.set.as_mut().expect("claimed"),
+                            &mut kept,
+                            retry_pre_canon,
+                            lease_ptr,
+                            &input,
+                            cols,
+                            lg_n,
+                            rate_bits,
+                            salt_seed,
+                            cap_height,
+                            capture_role,
+                        )
+                    });
                 }
-                clear_rep_map_cache();
-                OOM_RETRIES.fetch_add(1, Ordering::Relaxed);
-                result = range("gpu:device", || {
-                    run(held.lane(), out.set.as_mut().expect("claimed"), &mut kept, pre_canon, lease_ptr, &input, cols, lg_n, rate_bits, salt_seed, cap_height, capture_role)
-                });
-            } else {
-                idle_checked = Some(false);
+                Err(stage_err) => {
+                    idle_checked = Some(true);
+                    result = Err(stage_err);
+                }
             }
         }
     }
@@ -2644,7 +2773,7 @@ fn commit_input<F: RichField, H: Hasher<F>>(
         Err(e) => {
             // Keep `held` locked/held while confirming device idle!
             let idle = idle_checked.unwrap_or_else(confirm_device_idle_after_error);
-            if e.contains("out of memory") && idle {
+            if e.is_oom() && idle {
                 // Still no room after dropping the caches: release the lane and buffers cleanly
                 // and run this commitment on the CPU; the GPU stays on for the next ones.
                 unsafe { ffi::cudaGetLastError() };
@@ -2653,7 +2782,7 @@ fn commit_input<F: RichField, H: Hasher<F>>(
                 drop(lease);
                 drop(kept);
                 OOM_FALLBACKS.fetch_add(1, Ordering::Relaxed);
-                log::warn!("plonky2 GPU commitment: out of device memory, this commitment on the CPU: {e}");
+                log::warn!("plonky2 GPU commitment: out of device memory, this commitment on the CPU: {}", e.message());
                 return Err("gpu_oom");
             }
             if idle {
@@ -2676,9 +2805,32 @@ fn commit_input<F: RichField, H: Hasher<F>>(
                 core::mem::forget(kept);
             }
             GPU_ERRORS.fetch_add(1, Ordering::Relaxed);
-            log::error!("plonky2 GPU commitment failed, falling back to CPU for the rest of the process: {e}");
+            log::error!("plonky2 GPU commitment failed, falling back to CPU for the rest of the process: {}", e.message());
             Err("gpu_error")
         }
+    }
+}
+
+fn stage_host_input<F: RichField>(
+    set: &mut OutputSet,
+    input: &PolynomialCommitInput<'_, F>,
+    cols: usize,
+    lg_n: usize,
+    rate_bits: usize,
+) -> GpuResult<bool> {
+    let n = 1usize << lg_n;
+    match input {
+        PolynomialCommitInput::HostCoeffs(columns) | PolynomialCommitInput::HostValues(columns) if canon_outside_lock() => {
+            canonicalize_into(&mut set.input, columns, own_lde(lg_n, rate_bits))?;
+            Ok(true)
+        }
+        PolynomialCommitInput::PartitionWitness { witness, pin } => {
+            // Ensure at least `cols * n` capacity BEFORE packing so a subsequent non-deferred
+            // `out.input.ensure(cols * n)` in `run()` never reallocates and discards packed values.
+            pack_unique_into(&mut set.input, witness, &pin.unique_reps, cols * n)?;
+            Ok(true)
+        }
+        _ => Ok(false),
     }
 }
 
@@ -2774,7 +2926,7 @@ fn run<F: RichField>(
 
     #[cfg(feature = "gpu-fault-injection")]
     if inject("run_error") {
-        return Err("injected run_error".into());
+        return Err(GpuError::fatal("injected run_error"));
     }
 
     let kept = kept_guard.0.map(|(p, _)| p as *mut c_void);
@@ -2968,6 +3120,18 @@ fn run<F: RichField>(
             ktime::lap(stream, ph("c.d2h_coef", "c.d2h_coef.L"));
         }
     }
+    #[cfg(feature = "gpu-fault-injection")]
+    if coeffs_host.is_some() && inject("oom_after_d2h_coeffs") {
+        if device_leaves {
+            fault_injection::OOM_AFTER_D2H_COEFFS_DEVICE_LEAVES_HITS.fetch_add(1, Ordering::SeqCst);
+        }
+        let coeffs_stream = if device_leaves { copy_stream } else { stream };
+        stream_sync(coeffs_stream, "fault oom_after_d2h_coeffs")?;
+        return Err(GpuError::from_cuda_code(
+            CUDA_ERROR_MEMORY_ALLOCATION,
+            "injected fault after D2H coefficients".to_string(),
+        ));
+    }
     if device_leaves {
         // The tree hashes the column-major LDE; no row-major copy is needed.
     } else if leaf_order {
@@ -3027,7 +3191,7 @@ fn run<F: RichField>(
         #[cfg(feature = "gpu-fault-injection")]
         if inject("d2h_inflight_error") || inject("d2h_inflight_sync_fail") {
             fault_injection::arm_and_wait_for_pool_waiter();
-            return Err("injected failure with the leaf download in flight".into());
+            return Err(GpuError::fatal("injected failure with the leaf download in flight"));
         }
     }
     if device_leaves {
@@ -4813,5 +4977,28 @@ mod blinding_and_intt_tests {
         let free_after2 = RESIDENT_POOL.free.lock().unwrap().len();
         assert_eq!(after_q2, before_q2 + 1, "begin_capture path without device views must still quarantine");
         assert_eq!(free_after2, free_before2, "quarantined buffer after begin_capture must not enter RESIDENT_POOL");
+    }
+
+    #[test]
+    fn gpu_error_classifies_oom_by_ffi_code_not_message_text() {
+        let cuda_oom_without_keyword =
+            GpuError::from_cuda_code(CUDA_ERROR_MEMORY_ALLOCATION, "device alloc failed".to_string());
+        assert!(cuda_oom_without_keyword.is_oom());
+
+        let zeknox_neg_oom_without_keyword =
+            GpuError::from_zeknox_code(-CUDA_ERROR_MEMORY_ALLOCATION, "zeknox alloc failed".to_string());
+        assert!(zeknox_neg_oom_without_keyword.is_oom());
+
+        let zeknox_pos_oom_without_keyword =
+            GpuError::from_zeknox_code(CUDA_ERROR_MEMORY_ALLOCATION, "zeknox alloc failed".to_string());
+        assert!(zeknox_pos_oom_without_keyword.is_oom());
+
+        let cuda_non_oom_with_keyword =
+            GpuError::from_cuda_code(1, "out of memory mentioned in non-OOM text".to_string());
+        assert!(!cuda_non_oom_with_keyword.is_oom());
+
+        let zeknox_non_oom_with_keyword =
+            GpuError::from_zeknox_code(-700, "out of memory mentioned in illegal address text".to_string());
+        assert!(!zeknox_non_oom_with_keyword.is_oom());
     }
 }

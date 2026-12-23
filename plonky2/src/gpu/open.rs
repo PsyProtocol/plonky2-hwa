@@ -138,7 +138,7 @@ pub(crate) fn openings<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>,
     });
     let out = match result {
         Ok(v) => v,
-        Err(e) if e.contains("out of memory") => {
+        Err(e) if e.is_oom() => {
             unsafe { ffi::cudaGetLastError() };
             log::warn!("plonky2 GPU openings: out of device memory, these openings on the CPU");
             return None;

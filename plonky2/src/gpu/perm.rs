@@ -189,7 +189,7 @@ pub(crate) fn partial_products<F: RichField + Extendable<D>, C: GenericConfig<D,
     let out = match result {
         Ok(Some(v)) => v,
         Ok(None) => return None,
-        Err(e) if e.contains("out of memory") => {
+        Err(e) if e.is_oom() => {
             unsafe { ffi::cudaGetLastError() };
             log::warn!("plonky2 GPU partial products: out of device memory, this proof on the CPU");
             return None;
@@ -301,7 +301,7 @@ pub(crate) fn partial_products_to_device<F: RichField + Extendable<D>, C: Generi
             Some(out_cols)
         }
         Ok(None) => None,
-        Err(e) if e.contains("out of memory") => {
+        Err(e) if e.is_oom() => {
             unsafe { ffi::cudaGetLastError() };
             log::warn!("plonky2 GPU partial products (device): out of device memory, falling back");
             None

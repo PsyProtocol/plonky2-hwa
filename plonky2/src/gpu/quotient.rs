@@ -236,12 +236,12 @@ fn poseidon_constants() -> Vec<u64> {
 
 /// Uploads the Poseidon constants once (call under the GPU lock).
 pub(super) fn init_once() -> GpuResult<()> {
-    static INIT: OnceLock<Result<(), String>> = OnceLock::new();
+    static INIT: OnceLock<GpuResult<()>> = OnceLock::new();
     INIT.get_or_init(|| {
         let c = poseidon_constants();
         let expected = unsafe { plonky2_quotient_poseidon_constants_len() } as usize;
         if c.len() != expected {
-            return Err(format!("Poseidon constants: {} values, kernel expects {expected}", c.len()));
+            return Err(super::GpuError::fatal(format!("Poseidon constants: {} values, kernel expects {expected}", c.len())));
         }
         cuda(unsafe { plonky2_quotient_init(c.as_ptr(), c.len() as u32) }, "quotient constants")
     })
@@ -742,7 +742,7 @@ fn run<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
                         stage_log::quotient_event("gpu", "", exec.elapsed().as_secs_f64(), total.elapsed().as_secs_f64());
                         Ok((out, big_n, coeffs_only, dev_coeffs, plan_ref.clone()))
                     }
-                    Err(e) if e.contains("out of memory") => {
+                    Err(e) if e.is_oom() => {
                         unsafe { ffi::cudaGetLastError() };
                         Q_OOM.fetch_add(1, Ordering::Relaxed);
                         Err("gpu_oom".into())
@@ -788,11 +788,10 @@ fn run<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
     });
     // Running out of device memory is not a device fault: drop the caches and use the CPU for
     // this quotient.
-    let oom = matches!(&result, Err(e) if e.contains("out of memory"));
+    let oom = result.as_ref().is_err_and(super::GpuError::is_oom);
     if oom {
         release_device_caches(&mut state.q);
         Q_OOM.fetch_add(1, Ordering::Relaxed);
-        result = Err("oom".into());
     }
     drop(state);
     if debug_point.is_none() && !keep_all() {
@@ -809,7 +808,7 @@ fn run<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
             }
             Ok((out, big_n, coeffs_only, dev_coeffs, plan_ref.clone()))
         }
-        Err(e) if e == "oom" => {
+        Err(e) if e.is_oom() => {
             log::warn!("plonky2 GPU quotient: out of device memory, caches dropped, this quotient on the CPU");
             Err("gpu_oom".into())
         }
