@@ -6,10 +6,9 @@ use ops::Square;
 use packed::PackedField;
 pub use plonky2_field::{goldilocks_field, ops, packed, types};
 
-#[path = "../../field/src/arch/x86_64/avx2_goldilocks_field.rs"]
-mod avx2;
-#[path = "../../field/src/arch/x86_64/avx512_goldilocks_field.rs"]
-mod avx512;
+#[path = "../../field/src/arch/x86_64/mod.rs"]
+mod x86_64;
+use x86_64::{avx2_goldilocks_field as avx2, avx512_goldilocks_field as avx512};
 
 #[path = "../../field/src/runtime/fft_pair.rs"]
 mod fft_pair;

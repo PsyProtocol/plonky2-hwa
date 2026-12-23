@@ -61,10 +61,10 @@ for suite in "$@"; do
             RUSTFLAGS="-Zsanitizer=address -Cforce-frame-pointers=yes" \
                 cargo "${test_args[@]}" --target x86_64-unknown-linux-gnu --features runtime-simd-check \
                 --lib -- runtime_simd::tests merkle_tree::tests folded_rounds_match_sparse_coefficients \
-                state_layout_preserves_raw_lanes
+                state_layout_preserves_raw_lanes eval_fns runtime_quotient_matches_scalar test_proof_compression
             ;;
         formal)
-            for module in CpuLanes CpuMul CpuMds CpuFft; do
+            for module in CpuLanes CpuMul CpuMds CpuFft CpuQuotient; do
                 "${LEAN:-lean}" -DwarningAsError=true "plonky2/formal/$module.lean"
             done
             python3 plonky2/formal/check_sparse.py

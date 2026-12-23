@@ -7,6 +7,7 @@ use plonky2_field::polynomial::PolynomialCoeffs;
 use super::circuit_builder::{LookupChallenges, NUM_COINS_LOOKUP};
 use super::vars::EvaluationVarsBase;
 use crate::field::extension::{Extendable, FieldExtension};
+use crate::field::packable::Packable;
 use crate::field::packed::PackedField;
 use crate::field::types::Field;
 use crate::field::zero_poly_coset::ZeroPolyOnCoset;
@@ -342,24 +343,77 @@ pub(crate) struct VanishingColumnsBatch<'a, F> {
     pub s_sigmas: &'a [F],
 }
 
-/// `eval_vanishing_poly_base_batch` for circuits without lookups, on `P::WIDTH` points at a time.
-/// Returns the same field values; `res[k][i]` is the value for point `k` and challenge `i`. The
-/// batch size must be a multiple of `P::WIDTH`.
-pub(crate) fn eval_vanishing_poly_base_batch_packed<
+/// A no-lookup batch, borrowed only for the duration of a single dispatch.
+pub(crate) struct QuotientBatch<'a, F: RichField + Extendable<D>, const D: usize> {
+    pub common_data: &'a CommonCircuitData<F, D>,
+    pub indices_batch: &'a [usize],
+    pub xs_batch: &'a [F],
+    pub vars_batch: EvaluationVarsBaseBatch<'a, F>,
+    pub columns: VanishingColumnsBatch<'a, F>,
+    pub betas: &'a [F],
+    pub gammas: &'a [F],
+    pub alphas: &'a [F],
+    pub z_h_on_coset: &'a ZeroPolyOnCoset<F>,
+}
+
+#[cfg(all(
+    feature = "runtime-simd",
+    target_arch = "x86_64",
+    not(feature = "cuda")
+))]
+impl<F: RichField + Extendable<D>, const D: usize> crate::field::runtime::PackedTask<F>
+    for QuotientBatch<'_, F, D>
+{
+    type Output = Vec<Vec<F>>;
+
+    #[inline(always)]
+    fn run<P: PackedField<Scalar = F>>(self) -> Self::Output {
+        debug_assert_eq!(self.vars_batch.packing.unwrap().width(), P::WIDTH);
+        eval_vanishing_poly_base_batch_packed::<F, P, D>(self)
+    }
+}
+
+impl<F: RichField + Extendable<D>, const D: usize> QuotientBatch<'_, F, D> {
+    pub(crate) fn evaluate(self) -> Vec<Vec<F>> {
+        #[cfg(all(
+            feature = "runtime-simd",
+            target_arch = "x86_64",
+            not(feature = "cuda")
+        ))]
+        if let Some(packing) = self.vars_batch.packing {
+            return packing.execute::<F, _>(self);
+        }
+        eval_vanishing_poly_base_batch_packed::<F, <F as Packable>::Packing, D>(self)
+    }
+}
+
+/// Evaluate a whole number of packs. Output is point-major, then challenge.
+#[cfg_attr(
+    all(
+        feature = "runtime-simd",
+        target_arch = "x86_64",
+        not(feature = "cuda")
+    ),
+    inline(always)
+)]
+fn eval_vanishing_poly_base_batch_packed<
     F: RichField + Extendable<D>,
     P: PackedField<Scalar = F>,
     const D: usize,
 >(
-    common_data: &CommonCircuitData<F, D>,
-    indices_batch: &[usize],
-    xs_batch: &[F],
-    vars_batch: EvaluationVarsBaseBatch<F>,
-    columns: VanishingColumnsBatch<F>,
-    betas: &[F],
-    gammas: &[F],
-    alphas: &[F],
-    z_h_on_coset: &ZeroPolyOnCoset<F>,
+    batch: QuotientBatch<F, D>,
 ) -> Vec<Vec<F>> {
+    let QuotientBatch {
+        common_data,
+        indices_batch,
+        xs_batch,
+        vars_batch,
+        columns,
+        betas,
+        gammas,
+        alphas,
+        z_h_on_coset,
+    } = batch;
     assert_eq!(
         common_data.num_lookup_polys, 0,
         "lookups need the scalar path"
@@ -1263,4 +1317,90 @@ pub fn check_lookup_constraints_circuit<F: RichField + Extendable<D>, const D: u
         ));
     }
     constraints
+}
+
+#[cfg(all(
+    test,
+    feature = "runtime-simd",
+    target_arch = "x86_64",
+    not(feature = "cuda")
+))]
+#[test]
+fn runtime_quotient_matches_scalar() {
+    use crate::field::goldilocks_field::GoldilocksField as F;
+    use crate::field::runtime::Packing;
+    use crate::hash::hash_types::HashOut;
+    use crate::plonk::circuit_data::CircuitConfig;
+    use crate::plonk::config::PoseidonGoldilocksConfig;
+
+    let mut builder = CircuitBuilder::<F, 2>::new(CircuitConfig::standard_recursion_config());
+    let x = builder.add_virtual_target();
+    let y = builder.square(x);
+    builder.register_public_input(y);
+    let common = builder.build::<PoseidonGoldilocksConfig>().common;
+    let challenges = common.config.num_challenges;
+    let hash = HashOut::ZERO;
+    let z = ZeroPolyOnCoset::new(common.degree_bits(), 3);
+    let points = F::two_adic_subgroup(common.degree_bits() + 3);
+    let mut seed = 1u64;
+    let mut words = |count: usize| {
+        (0..count)
+            .map(|i| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                F(match i % 11 {
+                    0 => 0,
+                    1 => 1,
+                    2 => 0xffff_ffff_0000_0001,
+                    3 => u64::MAX,
+                    _ => seed,
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    for p in [Packing::avx2(), Packing::avx512()].into_iter().flatten() {
+        for n in [p.width(), 2 * p.width(), 32] {
+            let indices: Vec<_> = (0..n).map(|i| (i + 3) % points.len()).collect();
+            let xs: Vec<_> = indices
+                .iter()
+                .map(|&i| F::coset_shift() * points[i])
+                .collect();
+            let constants = words(n * common.num_constants);
+            let wires = words(n * common.config.num_wires);
+            let zs = words(n * challenges);
+            let next = words(n * challenges);
+            let products = words(n * challenges * common.num_partial_products);
+            let sigmas = words(n * common.config.num_routed_wires);
+            let betas = [F::from_canonical_u64(3), F::from_canonical_u64(7)];
+            let gammas = [F::from_canonical_u64(13), F::from_canonical_u64(19)];
+            let alphas = [F::from_canonical_u64(29), F::from_canonical_u64(31)];
+            assert_eq!(challenges, alphas.len());
+            let make = |packing| {
+                let mut vars_batch = EvaluationVarsBaseBatch::new(n, &constants, &wires, &hash);
+                vars_batch.packing = packing;
+                QuotientBatch {
+                    common_data: &common,
+                    indices_batch: &indices,
+                    xs_batch: &xs,
+                    vars_batch,
+                    columns: VanishingColumnsBatch {
+                        local_zs: &zs,
+                        next_zs: &next,
+                        partial_products: &products,
+                        s_sigmas: &sigmas,
+                    },
+                    betas: &betas,
+                    gammas: &gammas,
+                    alphas: &alphas,
+                    z_h_on_coset: &z,
+                }
+            };
+            let scalar = eval_vanishing_poly_base_batch_packed::<F, F, 2>(make(None));
+            assert_eq!(
+                make(Some(p)).evaluate(),
+                scalar,
+                "n={n} width={}",
+                p.width()
+            );
+        }
+    }
 }

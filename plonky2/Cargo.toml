@@ -12,9 +12,9 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
-# Optional x86-64 runtime dispatch for Goldilocks FFTs and Poseidon Merkle batches.
+# Optional x86-64 runtime dispatch for Goldilocks FFTs, quotients and Merkle batches.
 runtime-simd = ["std", "plonky2_field/runtime-simd"]
-# Check accelerated transforms and Merkle batches against the original implementations.
+# Check transforms, quotients and Merkle batches against the original implementations.
 runtime-simd-check = ["runtime-simd", "plonky2_field/runtime-simd-check"]
 default = ["gate_testing", "parallel", "rand_chacha", "std", "timing", "ts-rs", "serialize_speedy"]
 gate_testing = []

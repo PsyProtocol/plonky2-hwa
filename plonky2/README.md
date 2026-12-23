@@ -5,7 +5,7 @@ Plonky2 is a SNARK implementation based on techniques from PLONK and FRI. It is 
 Plonky2 is built for speed, and features a highly efficient recursive circuit. On a Macbook Pro, recursive proofs can be generated in about 170 ms.
 
 
-## Optional CPU SIMD for FFTs and Merkle hashing
+## Optional CPU SIMD for FFTs, quotients and Merkle hashing
 
 Enable `plonky2/runtime-simd` on the dependency used by the prover. For a
 portable x86-64 release, keep the baseline compilation target. Global
@@ -16,7 +16,12 @@ outside the guarded kernels that other machines cannot execute.
   Merkle batches select AVX-512 (8 lanes), AVX2 (4 lanes), or scalar code.
   FFTs smaller than two vectors use the original path. Explicit AVX2 and
   AVX-512 builds retain their compile-time FFT packing and representation.
-  Extension fields and quotient packing still follow the compilation target.
+  Extension fields still follow the compilation target.
+* Goldilocks quotient batches without lookups use a wider runtime backend
+  when available and the batch fits whole vectors. Built-in packed gates
+  share that selection. Other gates keep their existing evaluators.
+  Lookup circuits and `PLONKY2_QUOTIENT_REFERENCE=1` keep the reference
+  quotient path.
 * ARM, WASM and CUDA builds retain their original FFT and hash paths. The feature requires
   `std` and is off by default.
 
@@ -28,10 +33,13 @@ cargo test --release -p plonky2 --features runtime-simd --lib
 ### Checking prover equivalence
 
 Enable `plonky2/runtime-simd-check` on the prover to check every dispatched
-transform and Merkle batch in release builds. This enables `runtime-simd`.
+transform, quotient batch and Merkle batch in release builds. This enables `runtime-simd`.
 It repeats the FFT butterfly stages on a scalar copy of the bit-reversed
 input and recomputes Merkle digests with the single-input functions.
-A mismatch in raw Goldilocks words panics. Use this for validation only.
+These checks compare raw Goldilocks words. For quotient evaluation, the
+checker recomputes each batch via the reference path and compares field
+values for every point and challenge before division by the vanishing
+polynomial. Any mismatch panics. Use this for validation only.
 Each concurrent checked FFT needs an extra 8 bytes per input element.
 CUDA builds exclude the runtime dispatchers and their checks.
 

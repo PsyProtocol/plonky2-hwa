@@ -23,6 +23,14 @@ pub struct EvaluationVars<'a, F: RichField + Extendable<D>, const D: usize> {
 #[derive(Debug, Copy, Clone)]
 pub struct EvaluationVarsBaseBatch<'a, F: Field> {
     batch_size: usize,
+    // Only the packed CPU quotient path opts in. Reference evaluations
+    // must not accidentally exercise the same gate backend.
+    #[cfg(all(
+        feature = "runtime-simd",
+        target_arch = "x86_64",
+        not(feature = "cuda")
+    ))]
+    pub(crate) packing: Option<crate::field::runtime::Packing>,
     pub local_constants: &'a [F],
     pub local_wires: &'a [F],
     pub public_inputs_hash: &'a HashOut<F>,
@@ -72,6 +80,12 @@ impl<'a, F: Field> EvaluationVarsBaseBatch<'a, F> {
         assert_eq!(local_wires.len() % batch_size, 0);
         Self {
             batch_size,
+            #[cfg(all(
+                feature = "runtime-simd",
+                target_arch = "x86_64",
+                not(feature = "cuda")
+            ))]
+            packing: None,
             local_constants,
             local_wires,
             public_inputs_hash,

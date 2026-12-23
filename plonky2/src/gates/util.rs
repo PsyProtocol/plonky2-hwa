@@ -53,7 +53,22 @@ impl<'a, P: PackedField> StridedConstraintConsumer<'a, P> {
     }
 
     /// Emit one constraint.
-    #[inline]
+    #[cfg_attr(
+        all(
+            feature = "runtime-simd",
+            target_arch = "x86_64",
+            not(feature = "cuda")
+        ),
+        inline(always)
+    )]
+    #[cfg_attr(
+        not(all(
+            feature = "runtime-simd",
+            target_arch = "x86_64",
+            not(feature = "cuda")
+        )),
+        inline
+    )]
     pub fn one(&mut self, constraint: P) {
         if !core::ptr::eq(self.start, self.end) {
             // # Safety
@@ -75,6 +90,14 @@ impl<'a, P: PackedField> StridedConstraintConsumer<'a, P> {
     }
 
     /// Convenience method that calls `.one()` multiple times.
+    #[cfg_attr(
+        all(
+            feature = "runtime-simd",
+            target_arch = "x86_64",
+            not(feature = "cuda")
+        ),
+        inline(always)
+    )]
     pub fn many<I: IntoIterator<Item = P>>(&mut self, constraints: I) {
         constraints
             .into_iter()

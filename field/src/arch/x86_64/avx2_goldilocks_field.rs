@@ -55,7 +55,8 @@ impl Add<Avx2GoldilocksField> for GoldilocksField {
     }
 }
 impl AddAssign<Self> for Avx2GoldilocksField {
-    #[inline]
+    #[cfg_attr(feature = "runtime-simd", inline(always))]
+    #[cfg_attr(not(feature = "runtime-simd"), inline)]
     fn add_assign(&mut self, rhs: Self) {
         *self = *self + rhs;
     }
@@ -114,7 +115,8 @@ impl Mul<Self> for Avx2GoldilocksField {
 }
 impl Mul<GoldilocksField> for Avx2GoldilocksField {
     type Output = Self;
-    #[inline]
+    #[cfg_attr(feature = "runtime-simd", inline(always))]
+    #[cfg_attr(not(feature = "runtime-simd"), inline)]
     fn mul(self, rhs: GoldilocksField) -> Self {
         self * Self::from(rhs)
     }
@@ -127,7 +129,8 @@ impl Mul<Avx2GoldilocksField> for GoldilocksField {
     }
 }
 impl MulAssign<Self> for Avx2GoldilocksField {
-    #[inline]
+    #[cfg_attr(feature = "runtime-simd", inline(always))]
+    #[cfg_attr(not(feature = "runtime-simd"), inline)]
     fn mul_assign(&mut self, rhs: Self) {
         *self = *self * rhs;
     }
@@ -148,8 +151,14 @@ impl Neg for Avx2GoldilocksField {
 }
 
 impl Product for Avx2GoldilocksField {
-    #[inline]
+    #[cfg_attr(feature = "runtime-simd", inline(always))]
+    #[cfg_attr(not(feature = "runtime-simd"), inline)]
     fn product<I: Iterator<Item = Self>>(iter: I) -> Self {
+        #[cfg(feature = "runtime-simd")]
+        {
+            super::product(iter)
+        }
+        #[cfg(not(feature = "runtime-simd"))]
         iter.reduce(|x, y| x * y).unwrap_or(Self::ONES)
     }
 }
@@ -204,7 +213,8 @@ impl Square for Avx2GoldilocksField {
 
 impl Sub<Self> for Avx2GoldilocksField {
     type Output = Self;
-    #[inline]
+    #[cfg_attr(feature = "runtime-simd", inline(always))]
+    #[cfg_attr(not(feature = "runtime-simd"), inline)]
     fn sub(self, rhs: Self) -> Self {
         Self::new(unsafe { sub(self.get(), rhs.get()) })
     }
@@ -338,7 +348,8 @@ unsafe fn add(x: __m256i, y: __m256i) -> __m256i {
     shift(res_s)
 }
 
-#[inline]
+#[cfg_attr(feature = "runtime-simd", inline(always))]
+#[cfg_attr(not(feature = "runtime-simd"), inline)]
 unsafe fn sub(x: __m256i, y: __m256i) -> __m256i {
     let mut y_s = shift(y);
     y_s = canonicalize_s(y_s);

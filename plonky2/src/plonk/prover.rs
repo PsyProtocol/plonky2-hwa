@@ -31,8 +31,7 @@ use crate::plonk::config::{GenericConfig, Hasher, ProverCompute};
 use crate::plonk::plonk_common::PlonkOracle;
 use crate::plonk::proof::{OpeningSet, Proof, ProofWithPublicInputs};
 use crate::plonk::vanishing_poly::{
-    eval_vanishing_poly_base_batch, eval_vanishing_poly_base_batch_packed, get_lut_poly,
-    VanishingColumnsBatch,
+    eval_vanishing_poly_base_batch, get_lut_poly, QuotientBatch, VanishingColumnsBatch,
 };
 use crate::plonk::vars::EvaluationVarsBaseBatch;
 use crate::timed;
@@ -1208,6 +1207,19 @@ fn compute_quotient_polys_cpu<
     // straight into column-major batch buffers and the vanishing terms are evaluated
     // `P::WIDTH` points at a time.
     let packed_width = <<F as Packable>::Packing as PackedField>::WIDTH;
+    #[cfg(all(
+        feature = "runtime-simd",
+        target_arch = "x86_64",
+        not(feature = "cuda")
+    ))]
+    let packing = {
+        use crate::field::goldilocks_field::GoldilocksField;
+        use crate::field::runtime::Packing;
+        let backend = Packing::detect();
+        (core::any::TypeId::of::<F>() == core::any::TypeId::of::<GoldilocksField>()
+            && backend.width() > packed_width)
+            .then_some(backend)
+    };
     let packed_batch = |indices_batch: &[usize], xs_batch: &[F]| -> Result<Vec<Vec<F>>> {
         let n = xs_batch.len();
         let num_routed_wires = common_data.config.num_routed_wires;
@@ -1263,12 +1275,22 @@ fn compute_quotient_polys_cpu<
             &local_wires_batch,
             public_inputs_hash,
         );
-        Ok(eval_vanishing_poly_base_batch_packed::<F, <F as Packable>::Packing, D>(
+        #[cfg(all(
+            feature = "runtime-simd",
+            target_arch = "x86_64",
+            not(feature = "cuda")
+        ))]
+        let vars_batch = {
+            let mut vars = vars_batch;
+            vars.packing = packing.filter(|p| n % p.width() == 0);
+            vars
+        };
+        Ok(QuotientBatch {
             common_data,
             indices_batch,
-            &shifted_xs_batch,
+            xs_batch: &shifted_xs_batch,
             vars_batch,
-            VanishingColumnsBatch {
+            columns: VanishingColumnsBatch {
                 local_zs: &local_zs_batch,
                 next_zs: &next_zs_batch,
                 partial_products: &partial_products_batch,
@@ -1277,8 +1299,9 @@ fn compute_quotient_polys_cpu<
             betas,
             gammas,
             alphas,
-            &z_h_on_coset,
-        ))
+            z_h_on_coset: &z_h_on_coset,
+        }
+        .evaluate())
     };
 
     let use_packed = !has_lookup && !crate::util::stage_log::quotient_reference();
@@ -1293,7 +1316,14 @@ fn compute_quotient_polys_cpu<
             let mut quotient_values_batch = if use_packed && n % packed_width == 0 {
                 let values = packed_batch(&indices_batch, xs_batch)?;
                 // Every proof made by the test suite checks the packed path against the original.
-                #[cfg(test)]
+                #[cfg(any(
+                    test,
+                    all(
+                        feature = "runtime-simd-check",
+                        target_arch = "x86_64",
+                        not(feature = "cuda")
+                    )
+                ))]
                 assert!(
                     values == reference_batch(&indices_batch, xs_batch)?,
                     "packed quotient evaluation differs from the reference in batch {batch_i}"

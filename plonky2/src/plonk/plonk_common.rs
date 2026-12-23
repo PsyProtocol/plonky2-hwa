@@ -115,6 +115,14 @@ pub(crate) fn reduce_with_powers_multi<
     cumul
 }
 
+#[cfg_attr(
+    all(
+        feature = "runtime-simd",
+        target_arch = "x86_64",
+        not(feature = "cuda")
+    ),
+    inline(always)
+)]
 pub fn reduce_with_powers<'a, P: PackedField, T: IntoIterator<Item = &'a P>>(
     terms: T,
     alpha: P::Scalar,

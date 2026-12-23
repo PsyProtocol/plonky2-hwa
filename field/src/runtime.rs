@@ -12,6 +12,7 @@ use crate::arch::x86_64::avx2_goldilocks_field::Avx2GoldilocksField;
 use crate::arch::x86_64::avx512_goldilocks_field::Avx512GoldilocksField;
 use crate::goldilocks_field::GoldilocksField;
 use crate::packed::PackedField;
+use crate::types::Field;
 
 /// A batch of work that can run at any supported width. Inline `run` into
 /// the target-feature entry point so arithmetic can use its instructions.
@@ -87,6 +88,56 @@ impl Packing {
     }
 }
 
+/// A by-value operation may own mutable borrows for the duration of the
+/// call. The caller never needs to name or cast a concrete vector type.
+pub trait PackedTask<F: Field> {
+    type Output;
+    fn run<P: PackedField<Scalar = F>>(self) -> Self::Output;
+}
+
+trait Dispatch: Field {
+    fn execute<T: PackedTask<Self>>(packing: Packing, task: T) -> T::Output;
+}
+
+impl<F: Field> Dispatch for F {
+    #[inline]
+    default fn execute<T: PackedTask<Self>>(_: Packing, task: T) -> T::Output {
+        task.run::<Self>()
+    }
+}
+
+impl Dispatch for GoldilocksField {
+    #[inline]
+    fn execute<T: PackedTask<Self>>(packing: Packing, task: T) -> T::Output {
+        // SAFETY: Packing constructors check the features of the selected entry point.
+        unsafe {
+            match packing.0 {
+                Backend::Scalar => task.run::<Self>(),
+                Backend::Avx2 => task_avx2(task),
+                Backend::Avx512 => task_avx512(task),
+            }
+        }
+    }
+}
+
+impl Packing {
+    /// Other fields have no runtime backend and execute in scalar form.
+    #[inline]
+    pub fn execute<F: Field, T: PackedTask<F>>(self, task: T) -> T::Output {
+        F::execute(self, task)
+    }
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn task_avx2<T: PackedTask<GoldilocksField>>(task: T) -> T::Output {
+    task.run::<Avx2GoldilocksField>()
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512cd,avx512vl")]
+unsafe fn task_avx512<T: PackedTask<GoldilocksField>>(task: T) -> T::Output {
+    task.run::<Avx512GoldilocksField>()
+}
+
 /// Only a checked Packing can construct a kernel. The function pointer stays private.
 #[derive(Debug)]
 pub struct Kernel<I: ?Sized, O>(unsafe fn(&I) -> O);
@@ -120,5 +171,24 @@ fn dispatch_for_all_cpu_feature_combinations() {
             _ => Backend::Avx2,
         };
         assert_eq!(actual, expected, "feature mask {mask:06b}");
+    }
+}
+
+#[test]
+fn packed_task_uses_requested_width() {
+    struct Width;
+    impl PackedTask<GoldilocksField> for Width {
+        type Output = usize;
+
+        #[inline(always)]
+        fn run<P: PackedField<Scalar = GoldilocksField>>(self) -> usize {
+            P::WIDTH
+        }
+    }
+    for p in [Some(Packing::detect()), Packing::avx2(), Packing::avx512()]
+        .into_iter()
+        .flatten()
+    {
+        assert_eq!(p.execute::<GoldilocksField, _>(Width), p.width());
     }
 }

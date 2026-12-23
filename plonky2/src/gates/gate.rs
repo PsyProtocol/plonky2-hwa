@@ -347,6 +347,14 @@ pub struct PrefixedGate<F: RichField + Extendable<D>, const D: usize> {
 }
 
 /// A gate's filter designed so that it is non-zero if `s = row`.
+#[cfg_attr(
+    all(
+        feature = "runtime-simd",
+        target_arch = "x86_64",
+        not(feature = "cuda")
+    ),
+    inline(always)
+)]
 pub fn compute_filter<K: PackedField>(
     row: usize,
     group_range: Range<usize>,

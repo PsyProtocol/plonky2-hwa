@@ -209,6 +209,14 @@ impl<F: RichField + Extendable<D>, const D: usize> Gate<F, D> for Exponentiation
 impl<F: RichField + Extendable<D>, const D: usize> PackedEvaluableBase<F, D>
     for ExponentiationGate<F, D>
 {
+    #[cfg_attr(
+        all(
+            feature = "runtime-simd",
+            target_arch = "x86_64",
+            not(feature = "cuda")
+        ),
+        inline(always)
+    )]
     fn eval_unfiltered_base_packed<P: PackedField<Scalar = F>>(
         &self,
         vars: EvaluationVarsBasePacked<P>,

@@ -140,6 +140,34 @@ pub fn test_eval_fns<
             for (dst, &v) in expected.iter_mut().zip(&values) {
                 *dst += v;
             }
+            #[cfg(all(
+                feature = "runtime-simd",
+                target_arch = "x86_64",
+                not(feature = "cuda")
+            ))]
+            {
+                use crate::field::runtime::Packing;
+                for packing in [Packing::avx2(), Packing::avx512()].into_iter().flatten() {
+                    let mut packed_vars = vars;
+                    packed_vars.packing = Some(packing);
+                    let mut packed_out = out.clone();
+                    gate.accumulate_filtered_base_batch(
+                        packed_vars,
+                        3,
+                        index,
+                        group.clone(),
+                        selectors,
+                        lookups,
+                        &mut packed_out,
+                    );
+                    ensure!(
+                        packed_out == expected,
+                        "runtime accumulation mismatch for {} at n={n}, width={}",
+                        gate.id(),
+                        packing.width()
+                    );
+                }
+            }
             gate.accumulate_filtered_base_batch(
                 vars, 3, index, group.clone(), selectors, lookups, &mut out,
             );

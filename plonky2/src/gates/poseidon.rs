@@ -499,6 +499,14 @@ impl<F: RichField + Extendable<D>, const D: usize> PackedEvaluableBase<F, D>
 {
     /// Packed counterpart of `eval_unfiltered_base_one`. It must yield exactly the same
     /// constraints, in the same order, for every lane.
+    #[cfg_attr(
+        all(
+            feature = "runtime-simd",
+            target_arch = "x86_64",
+            not(feature = "cuda")
+        ),
+        inline(always)
+    )]
     fn eval_unfiltered_base_packed<P: PackedField<Scalar = F>>(
         &self,
         vars: EvaluationVarsBasePacked<P>,

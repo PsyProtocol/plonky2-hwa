@@ -1,4 +1,4 @@
-# CPU FFT and Merkle equivalence
+# CPU FFT, quotient and Merkle equivalence
 
 Run the CPU regression suites from the repository root on Linux x86-64.
 Use a baseline build without global SIMD flags. The runner selects
@@ -29,6 +29,23 @@ cargo bench -p plonky2 --features runtime-simd --bench merkle_poseidon_batched -
   covers a single short row, 135-element leaves and parent pairs at
   batch sizes 8 and 128. Keep `runtime-simd-check` off when benchmarking.
   The external psy-node GUTA fixture is not part of this workspace.
+
+## Quotient equivalence
+
+`CpuQuotient.lean` models lane projection over field elements. Assuming
+the selected operations preserve zero, one, addition, subtraction and
+multiplication in each lane, it proves the selector-weighted accumulation,
+boundary term, permutation factors, partial products and the order of the
+two Horner loops. The first-factor product optimization also uses the
+left identity of multiplication. The model assumes identical input columns, challenges and gate
+outputs per lane. It does not verify the Rust memory layout, every gate
+formula, or the compiled quotient loop.
+
+`core` tests both supported vector widths when available, including
+noncanonical inputs, partial gate batches, multiple selector groups and
+nonzero accumulation buffers. It also compares each packed quotient batch
+in checked proofs against the independent point-wise reference. Quotient
+equivalence uses field equality because raw representatives can differ.
 
 ## FFT equivalence
 
@@ -68,6 +85,7 @@ and Python 3. The Python command checks `CpuMerkle`, `CpuRounds` and
 `CpuSparse` in a temporary directory.
 
 ```sh
+lean plonky2/formal/CpuQuotient.lean
 lean plonky2/formal/CpuFft.lean
 lean plonky2/formal/CpuLanes.lean
 lean plonky2/formal/CpuMul.lean

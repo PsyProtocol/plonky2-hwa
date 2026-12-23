@@ -27,7 +27,22 @@ pub(super) struct FilteredBatch<'a, F: RichField> {
 }
 
 impl<F: RichField> FilteredBatch<'_, F> {
-    #[inline]
+    #[cfg_attr(
+        all(
+            feature = "runtime-simd",
+            target_arch = "x86_64",
+            not(feature = "cuda")
+        ),
+        inline(always)
+    )]
+    #[cfg_attr(
+        not(all(
+            feature = "runtime-simd",
+            target_arch = "x86_64",
+            not(feature = "cuda")
+        )),
+        inline
+    )]
     fn consumer<'b, P: PackedField<Scalar = F>>(
         &self,
         out: &'b mut [F],
@@ -56,13 +71,53 @@ impl<F: RichField> FilteredBatch<'_, F> {
     ) where
         F: Extendable<D>,
     {
-        let width = <F as Packable>::Packing::WIDTH;
+        #[cfg(all(
+            feature = "runtime-simd",
+            target_arch = "x86_64",
+            not(feature = "cuda")
+        ))]
+        if let Some(packing) = self.vars.packing {
+            return packing.execute::<F, _>(GateTask::<_, _, D> {
+                batch: self,
+                gate,
+                out,
+                tail_mode,
+            });
+        }
+        self.packed_with::<<F as Packable>::Packing, D>(gate, out, tail_mode);
+    }
+
+    #[cfg_attr(
+        all(
+            feature = "runtime-simd",
+            target_arch = "x86_64",
+            not(feature = "cuda")
+        ),
+        inline(always)
+    )]
+    #[cfg_attr(
+        not(all(
+            feature = "runtime-simd",
+            target_arch = "x86_64",
+            not(feature = "cuda")
+        )),
+        inline
+    )]
+    fn packed_with<P: PackedField<Scalar = F>, const D: usize>(
+        &self,
+        gate: &impl PackedEvaluableBase<F, D>,
+        out: &mut [F],
+        tail_mode: Tail,
+    ) where
+        F: Extendable<D>,
+    {
+        let width = P::WIDTH;
         // Poseidon has a specialized scalar MDS. Other packed gates only
         // implement eval_unfiltered_base_packed, even for a single lane.
         if tail_mode == Tail::Scalar && width == 1 {
             return self.scalar(gate, out);
         }
-        let (packs, tail) = self.vars.pack::<<F as Packable>::Packing>();
+        let (packs, tail) = self.vars.pack::<P>();
         let mut offset = 0;
         for pack in packs {
             gate.eval_unfiltered_base_packed(pack, self.consumer(out, offset));
@@ -76,6 +131,35 @@ impl<F: RichField> FilteredBatch<'_, F> {
             }
             offset += 1;
         }
+    }
+}
+
+#[cfg(all(
+    feature = "runtime-simd",
+    target_arch = "x86_64",
+    not(feature = "cuda")
+))]
+struct GateTask<'a, 'b, F: RichField, G, const D: usize> {
+    batch: &'a FilteredBatch<'b, F>,
+    gate: &'a G,
+    out: &'a mut [F],
+    tail_mode: Tail,
+}
+
+#[cfg(all(
+    feature = "runtime-simd",
+    target_arch = "x86_64",
+    not(feature = "cuda")
+))]
+impl<F: RichField + Extendable<D>, G: PackedEvaluableBase<F, D>, const D: usize>
+    crate::field::runtime::PackedTask<F> for GateTask<'_, '_, F, G, D>
+{
+    type Output = ();
+
+    #[inline(always)]
+    fn run<P: PackedField<Scalar = F>>(self) {
+        self.batch
+            .packed_with::<P, D>(self.gate, self.out, self.tail_mode);
     }
 }
 
