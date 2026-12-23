@@ -387,7 +387,34 @@ fn fused_group<P: PackedField>(
 /// definitely zero.
 pub(crate) fn fft_classic<F: Field>(values: &mut [F], r: usize, root_table: &FftRootTable<F>) {
     reverse_index_bits_in_place(values);
+    fft_from_bit_reversed(values, r, root_table);
+}
 
+/// FFT of coefficients with implicit high zero coefficients. Permute only the
+/// nonzero prefix: reversing an index with r leading zeros appends r low zeros.
+pub fn fft_with_padding<F: Field>(
+    mut coeffs: Vec<F>,
+    rate_bits: usize,
+    roots: &FftRootTable<F>,
+) -> PolynomialValues<F> {
+    let n = coeffs.len();
+    let bits = log2_strict(n);
+    assert!(rate_bits < usize::BITS as usize - bits);
+    assert_eq!(roots.len(), bits + rate_bits);
+    reverse_index_bits_in_place(&mut coeffs);
+    if rate_bits != 0 {
+        coeffs.resize(n << rate_bits, F::ZERO);
+        // Spread backwards so no unread coefficient is overwritten. Other
+        // slots are overwritten by fill_zero_factor before any butterfly.
+        for i in (1..n).rev() {
+            coeffs[i << rate_bits] = coeffs[i];
+        }
+    }
+    fft_from_bit_reversed(&mut coeffs, rate_bits, roots);
+    PolynomialValues::new(coeffs)
+}
+
+fn fft_from_bit_reversed<F: Field>(values: &mut [F], r: usize, root_table: &FftRootTable<F>) {
     let n = values.len();
     let lg_n = log2_strict(n);
 
@@ -429,6 +456,20 @@ mod tests {
     use crate::goldilocks_field::GoldilocksField;
     use crate::polynomial::{PolynomialCoeffs, PolynomialValues};
     use crate::types::Field;
+
+    #[test]
+    fn implicit_padding_matches_full_fft() {
+        type F = GoldilocksField;
+        for n in [1, 2, 8, 1024, 8192] {
+            let coeffs: Vec<_> = (1..=n).map(F::from_canonical_usize).collect();
+            for rate_bits in 0..=4 {
+                let roots = super::fft_root_table(n << rate_bits);
+                let actual = super::fft_with_padding(coeffs.clone(), rate_bits, &roots);
+                let padded = PolynomialCoeffs::new(coeffs.clone()).lde(rate_bits);
+                assert_eq!(actual, fft(padded), "n={n}, rate_bits={rate_bits}");
+            }
+        }
+    }
 
     #[test]
     fn fft_and_ifft() {

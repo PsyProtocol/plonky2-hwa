@@ -237,6 +237,16 @@ fn lde_leaves_in_batches<F: RichField>(
     fft_root_table: Option<&FftRootTable<F>>,
 ) -> Vec<Vec<F>> {
     let mut leaves = vec![Vec::new(); rows];
+    let degree = rows >> rate_bits;
+    let powers: Vec<_> = F::coset_shift().powers().take(degree).collect();
+    let generated;
+    let roots = match fft_root_table {
+        Some(table) => table,
+        None => {
+            generated = crate::field::fft::fft_root_table(rows);
+            &generated
+        }
+    };
     for batch in polynomials.chunks(LDE_BATCH_COLUMNS) {
         let columns: Vec<Vec<F>> = crate::util::stage_log::acc("lde", || {
             batch
@@ -244,11 +254,9 @@ fn lde_leaves_in_batches<F: RichField>(
                 .map(|p| {
                     // Shift before padding: zero coefficients stay zero on the coset.
                     let mut coeffs = Vec::with_capacity(rows);
-                    coeffs.extend(F::coset_shift().powers().zip(&p.coeffs).map(|(r, &c)| r * c));
-                    coeffs.resize(rows, F::ZERO);
-                    PolynomialCoeffs::new(coeffs)
-                        .fft_with_options(Some(rate_bits), fft_root_table)
-                        .values
+                    coeffs.extend_from_slice(&p.coeffs);
+                    crate::field::batch_util::batch_multiply_inplace(&mut coeffs, &powers);
+                    crate::field::fft::fft_with_padding(coeffs, rate_bits, roots).values
                 })
                 .collect()
         });
@@ -375,12 +383,14 @@ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
             let degree_log = log2_strict(values[0].len());
             return Ok(PolynomialBatch { polynomials, merkle_tree, degree_log, rate_bits, blinding });
         }
+        // All columns use the same interpolation domain (validated above).
+        let roots = crate::field::fft::fft_root_table(values[0].len());
         let coeffs = timed!(
             timing,
             "IFFT",
             crate::util::stage_log::acc("ifft", || values
                 .into_par_iter()
-                .map(|v| v.ifft())
+                .map(|v| crate::field::fft::ifft_with_options(v, None, Some(&roots)))
                 .collect::<Vec<_>>())
         );
         Self::compute_from_coeffs(
@@ -501,7 +511,13 @@ fn batched_lde_leaves_match_full_transpose() {
     use crate::field::{fft::fft_root_table, types::Field};
 
     type F = GoldilocksField;
-    for (cols, degree, rate_bits) in [(65, 1024, 1), (135, 1024, 3), (224, 1024, 3)] {
+    for (cols, degree, rate_bits) in [
+        (65, 1024, 0),
+        (65, 1024, 1),
+        (80, 1024, 2),
+        (135, 1024, 3),
+        (224, 1024, 3),
+    ] {
         let polys: Vec<_> = (0..cols)
             .map(|i| PolynomialCoeffs::new((0..degree)
                 .map(|j| F::from_canonical_usize(i * degree + j + 1))

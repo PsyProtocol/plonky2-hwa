@@ -236,8 +236,7 @@ where
             "compute full witness",
             partition_witness.take().expect("partition witness").full_witness()
         );
-        // Interpolated on the device, the wires are read straight from the witness; the CPU path
-        // takes owned copies.
+        // Device interpolation reads the columns directly from the witness.
         #[cfg(feature = "cuda")]
         let gpu_wires = crate::util::stage_log::range("commit:wires", || {
             if !can_prove_on_gpu {
@@ -254,6 +253,8 @@ where
         });
         #[cfg(not(feature = "cuda"))]
         let gpu_wires: Option<(crate::hash::merkle_tree::MerkleTree<F, C::Hasher>, Vec<crate::field::polynomial::PolynomialCoeffs<F>>)> = None;
+        #[cfg(not(feature = "cuda"))]
+        let mut witness = witness;
         let batch = match gpu_wires {
             Some((merkle_tree, polynomials)) => PolynomialBatch {
                 degree_log: common_data.degree_bits(),
@@ -263,6 +264,26 @@ where
                 blinding: config.zero_knowledge && PlonkOracle::WIRES.blinding,
             },
             None => {
+                // Permutation and lookup only read routed wires after commitment.
+                // Transfer the remaining buffers directly to the in-place IFFT.
+                #[cfg(not(feature = "cuda"))]
+                let wires_values: Vec<PolynomialValues<F>> = timed!(
+                    timing,
+                    "compute wire polynomials",
+                    witness
+                        .wire_values
+                        .par_iter_mut()
+                        .enumerate()
+                        .map(|(i, column)| {
+                            PolynomialValues::new(if i < config.num_routed_wires {
+                                column.clone()
+                            } else {
+                                core::mem::take(column)
+                            })
+                        })
+                        .collect()
+                );
+                #[cfg(feature = "cuda")]
                 let wires_values: Vec<PolynomialValues<F>> = timed!(
                     timing,
                     "compute wire polynomials",
