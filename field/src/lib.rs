@@ -25,6 +25,8 @@ pub mod ops;
 pub mod packable;
 pub mod packed;
 pub mod polynomial;
+#[cfg(all(feature = "runtime-simd", target_arch = "x86_64"))]
+pub mod runtime;
 pub mod secp256k1_base;
 pub mod secp256k1_scalar;
 pub mod types;

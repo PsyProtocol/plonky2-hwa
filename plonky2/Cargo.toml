@@ -12,6 +12,10 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
+# Optional x86-64 runtime dispatch for Poseidon Merkle batches.
+runtime-simd = ["std", "plonky2_field/runtime-simd"]
+# Recompute each accelerated Merkle batch with the single-input implementation.
+runtime-simd-check = ["runtime-simd"]
 default = ["gate_testing", "parallel", "rand_chacha", "std", "timing", "ts-rs", "serialize_speedy"]
 gate_testing = []
 parallel = ["hashbrown/rayon", "plonky2_maybe_rayon/parallel"]

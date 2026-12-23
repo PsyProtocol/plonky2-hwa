@@ -11,6 +11,8 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
+# Optional x86-64 runtime dispatch for Poseidon Merkle batches.
+runtime-simd = ["std"]
 default = ["ts-rs"]
 std = []
 serialize_rkyv = ["dep:rkyv"]

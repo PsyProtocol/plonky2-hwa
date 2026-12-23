@@ -308,7 +308,14 @@ impl Poseidon for GoldilocksField {
         }
     }
 
-    #[inline]
+    #[cfg_attr(
+        all(feature = "runtime-simd", target_arch = "x86_64", not(feature = "cuda")),
+        inline(always)
+    )]
+    #[cfg_attr(
+        not(all(feature = "runtime-simd", target_arch = "x86_64", not(feature = "cuda"))),
+        inline
+    )]
     fn poseidon_packed<P: PackedField<Scalar = Self>>(input: [P; 12]) -> [P; 12] {
         match P::WIDTH {
             1 => poseidon12_mds_lanes::poseidon::<P, Simd<u64, 1>, 1>(input),
@@ -344,6 +351,7 @@ impl Poseidon for GoldilocksField {
 /// integer row sums as `mds_layer` and reduces them modulo p. Integer arithmetic wraps modulo
 /// 2^64 (the frequency-domain algorithm's signed intermediates are handled in two's complement);
 /// since each exact row sum is a non-negative integer below 2^64, wrapping cannot change it.
+#[forbid(unsafe_code)]
 pub(crate) mod poseidon12_mds_lanes {
     use core::ops::{Add, Sub};
     use core::simd::cmp::SimdPartialOrd;
@@ -428,34 +436,79 @@ pub(crate) mod poseidon12_mds_lanes {
     }
     impl_lanes!(1, 2, 4, 8, 16);
 
-    /// Views a packed state as `W` lanes of raw `u64` values.
+    // Preserve the raw representative of each word, including noncanonical
+    // inputs. The packed type owns its layout and handles lane access.
     #[inline(always)]
-    fn as_lanes<P: PackedField<Scalar = GoldilocksField>, const W: usize>(
-        state: &[P; 12],
-    ) -> &[[u64; W]; 12] {
+    fn load_state<P, L, const W: usize>(state: &[P; 12]) -> [L; 12]
+    where
+        P: PackedField<Scalar = GoldilocksField>,
+        L: Lanes<W>,
+    {
         assert_eq!(P::WIDTH, W);
-        assert_eq!(
-            core::mem::size_of::<[P; 12]>(),
-            core::mem::size_of::<[[u64; W]; 12]>()
-        );
-        // SAFETY: `PackedField` guarantees that `P` can be cast to `[P::Scalar; P::WIDTH]`,
-        // `GoldilocksField` is `repr(transparent)` over `u64`, and the sizes match (checked
-        // above). `P` holds `u64` lanes, so its alignment is at least that of `u64`.
-        unsafe { &*(state as *const [P; 12]).cast::<[[u64; W]; 12]>() }
+        core::array::from_fn(|r| {
+            let row = state[r].as_slice();
+            L::load(&core::array::from_fn(|i| row[i].0))
+        })
     }
 
-    /// Inverse of `as_lanes`.
     #[inline(always)]
-    fn from_lanes<P: PackedField<Scalar = GoldilocksField>, const W: usize>(
-        lanes: [[u64; W]; 12],
-    ) -> [P; 12] {
+    fn store_state<P, L, const W: usize>(state: [L; 12]) -> [P; 12]
+    where
+        P: PackedField<Scalar = GoldilocksField>,
+        L: Lanes<W>,
+    {
         assert_eq!(P::WIDTH, W);
-        assert_eq!(
-            core::mem::size_of::<[P; 12]>(),
-            core::mem::size_of::<[[u64; W]; 12]>()
-        );
-        // SAFETY: as in `as_lanes`; `read_unaligned` does not rely on the alignment of `lanes`.
-        unsafe { core::ptr::read_unaligned(lanes.as_ptr().cast::<[P; 12]>()) }
+        state.map(|row| {
+            let mut packed = P::ZEROS;
+            packed
+                .as_slice_mut()
+                .copy_from_slice(&row.store().map(GoldilocksField));
+            packed
+        })
+    }
+
+    #[cfg(all(
+        test,
+        feature = "runtime-simd",
+        target_arch = "x86_64",
+        not(feature = "cuda")
+    ))]
+    #[test]
+    fn state_layout_preserves_raw_lanes() {
+        use crate::field::runtime::{PackedOperation, Packing};
+        use crate::field::types::Field64;
+
+        fn check<P: PackedField<Scalar = GoldilocksField>, L: Lanes<W>, const W: usize>() {
+            // Unique, noncanonical representatives catch both reordering and reduction.
+            let rows: [[u64; W]; 12] = core::array::from_fn(|r| {
+                core::array::from_fn(|i| GoldilocksField::ORDER + (r * W + i) as u64)
+            });
+            let packed = store_state::<P, L, W>(rows.map(|row| L::load(&row)));
+            for r in 0..12 {
+                for i in 0..W {
+                    assert_eq!(packed[r].as_slice()[i].0, rows[r][i]);
+                }
+            }
+            assert_eq!(load_state::<P, L, W>(&packed).map(L::store), rows);
+        }
+
+        struct Layout;
+        impl PackedOperation for Layout {
+            type Input = ();
+            type Output = ();
+            fn run<P: PackedField<Scalar = GoldilocksField>>(_: &()) {
+                match P::WIDTH {
+                    1 => check::<P, Simd<u64, 1>, 1>(),
+                    4 => check::<P, Simd<u64, 4>, 4>(),
+                    8 => check::<P, Simd<u64, 8>, 8>(),
+                    _ => unreachable!(),
+                }
+            }
+        }
+        check::<GoldilocksField, Simd<u64, 1>, 1>();
+        for backend in [Packing::avx2(), Packing::avx512()].into_iter().flatten() {
+            backend.bind::<Layout>().call(&());
+        }
     }
 
     /// `mds_layer` on every lane.
@@ -465,8 +518,8 @@ pub(crate) mod poseidon12_mds_lanes {
         P: PackedField<Scalar = GoldilocksField>,
         L: Lanes<W>,
     {
-        let x: [L; 12] = core::array::from_fn(|r| L::load(&as_lanes::<P, W>(state)[r]));
-        from_lanes::<P, W>(mds_layer_lanes(x, &[0; 12]).map(L::store))
+        let x = load_state::<P, L, W>(state);
+        store_state::<P, L, W>(mds_layer_lanes(x, &[0; 12]))
     }
 
     /// Computes, for every lane, `mds_layer(x)` plus `constants` added to the row sums before
@@ -533,9 +586,9 @@ pub(crate) mod poseidon12_mds_lanes {
         } else {
             state[0] = sbox(state[0]);
         }
-        let x: [L; 12] = core::array::from_fn(|r| L::load(&as_lanes::<P, W>(state)[r]));
+        let x = load_state::<P, L, W>(state);
         let y = mds_layer_lanes(x, &NEXT_ROUND_CONSTANTS[round]);
-        *state = from_lanes::<P, W>(y.map(L::store));
+        *state = store_state::<P, L, W>(y);
     }
 
     /// The Poseidon permutation on every lane, with the partial rounds in their original
@@ -580,6 +633,63 @@ pub(crate) mod poseidon12_mds_lanes {
         }
         table
     };
+
+    // Each column is a coefficient of a formal variable. Column zero holds
+    // constants. After comparing the inputs to an S-box, replace its output
+    // on both sides by the same fresh variable. This checks the affine maps
+    // between nonlinear steps without expanding a degree-7 polynomial.
+    #[test]
+    fn folded_rounds_match_sparse_coefficients() {
+        type F = GoldilocksField;
+        const WIDTH: usize = 12;
+        const COLS: usize = 1 + WIDTH + 2 * HALF_N_FULL_ROUNDS * WIDTH + N_PARTIAL_ROUNDS;
+        let mut packed = [[F::ZERO; WIDTH]; COLS];
+        for i in 0..WIDTH {
+            packed[i + 1][i] = F::ONE;
+        }
+        let mut scalar = packed;
+        F::constant_layer(&mut packed[0], 0);
+        let mut next = WIDTH + 1;
+        for r in 0..N_ROUNDS {
+            let partial = (HALF_N_FULL_ROUNDS..HALF_N_FULL_ROUNDS + N_PARTIAL_ROUNDS).contains(&r);
+            if r == HALF_N_FULL_ROUNDS {
+                F::partial_first_constant_layer::<F, 1>(&mut scalar[0]);
+                scalar = scalar.map(|s| F::mds_partial_layer_init::<F, 1>(&s));
+            } else if !partial {
+                F::constant_layer(&mut scalar[0], r);
+            }
+            for i in 0..if partial { 1 } else { WIDTH } {
+                for col in 0..COLS {
+                    assert_eq!(
+                        packed[col][i], scalar[col][i],
+                        "round {r}, word {i}, coefficient {col}"
+                    );
+                    let value = if col == next { F::ONE } else { F::ZERO };
+                    packed[col][i] = value;
+                    scalar[col][i] = value;
+                }
+                next += 1;
+            }
+            if partial {
+                let j = r - HALF_N_FULL_ROUNDS;
+                scalar[0][0] += F::from_canonical_u64(F::FAST_PARTIAL_ROUND_CONSTANTS[j]);
+                scalar = scalar.map(|s| F::mds_partial_layer_fast(&s, j));
+            } else {
+                scalar = scalar.map(|s| F::mds_layer(&s));
+            }
+            for (col, state) in packed.iter_mut().enumerate() {
+                let constants = if col == 0 {
+                    &NEXT_ROUND_CONSTANTS[r]
+                } else {
+                    &[0; WIDTH]
+                };
+                let input = state.map(|x| Simd::<u64, 1>::splat(x.0));
+                *state = mds_layer_lanes(input, constants).map(|x| GoldilocksField(x[0]));
+            }
+        }
+        assert_eq!(next, COLS);
+        assert_eq!(packed, scalar);
+    }
 
     #[inline(always)]
     fn mds_multiply_freq<L: Lanes<W>, const W: usize>(state: [L; 12]) -> [L; 12] {
@@ -1100,7 +1210,7 @@ pub(crate) mod packed_tests {
         states
     }
 
-    fn check_packed_permutation<Pk: PackedField<Scalar = F>>(num_states: usize) {
+    pub(crate) fn check_packed_permutation<Pk: PackedField<Scalar = F>>(num_states: usize) {
         let mut rng = ChaCha8Rng::seed_from_u64(0x5eed_0001);
         let mut states = random_states(&mut rng, num_states);
         while !states.len().is_multiple_of(Pk::WIDTH) {

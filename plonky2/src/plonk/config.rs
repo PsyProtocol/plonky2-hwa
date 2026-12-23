@@ -108,11 +108,15 @@ pub trait Hasher<F: RichField>:
 
     fn two_to_one(left: Self::Hash, right: Self::Hash) -> Self::Hash;
 
-    /// Number of independent inputs that [`Hasher::hash_or_noop_batch`] and
-    /// [`Hasher::two_to_one_batch`] process at once. When it is greater than 1, Merkle tree
-    /// construction routes leaf and node hashing through the batch methods; otherwise it keeps the
-    /// one-at-a-time path.
+    /// Compile-time batch width. Use [`Hasher::batch_width`] for runtime dispatch.
     const BATCH_WIDTH: usize = 1;
+
+    /// Effective number of independent inputs processed at once. Merkle construction
+    /// uses the batch methods when this is greater than one.
+    #[inline]
+    fn batch_width() -> usize {
+        Self::BATCH_WIDTH
+    }
 
     /// Hashes every input with [`Hasher::hash_or_noop`].
     ///

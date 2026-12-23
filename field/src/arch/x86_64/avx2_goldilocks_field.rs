@@ -34,7 +34,8 @@ impl Avx2GoldilocksField {
 
 impl Add<Self> for Avx2GoldilocksField {
     type Output = Self;
-    #[inline]
+    #[cfg_attr(feature = "runtime-simd", inline(always))]
+    #[cfg_attr(not(feature = "runtime-simd"), inline)]
     fn add(self, rhs: Self) -> Self {
         Self::new(unsafe { add(self.get(), rhs.get()) })
     }
@@ -105,7 +106,8 @@ impl From<GoldilocksField> for Avx2GoldilocksField {
 
 impl Mul<Self> for Avx2GoldilocksField {
     type Output = Self;
-    #[inline]
+    #[cfg_attr(feature = "runtime-simd", inline(always))]
+    #[cfg_attr(not(feature = "runtime-simd"), inline)]
     fn mul(self, rhs: Self) -> Self {
         Self::new(unsafe { mul(self.get(), rhs.get()) })
     }
@@ -193,7 +195,8 @@ unsafe impl PackedField for Avx2GoldilocksField {
 }
 
 impl Square for Avx2GoldilocksField {
-    #[inline]
+    #[cfg_attr(feature = "runtime-simd", inline(always))]
+    #[cfg_attr(not(feature = "runtime-simd"), inline)]
     fn square(&self) -> Self {
         Self::new(unsafe { square(self.get()) })
     }
@@ -296,7 +299,8 @@ const EPSILON: __m256i = unsafe { transmute([GoldilocksField::ORDER.wrapping_neg
 
 /// Add 2^63 with overflow. Needed to emulate unsigned comparisons (see point 3. in
 /// packed_prime_field.rs).
-#[inline]
+#[cfg_attr(feature = "runtime-simd", inline(always))]
+#[cfg_attr(not(feature = "runtime-simd"), inline)]
 pub unsafe fn shift(x: __m256i) -> __m256i {
     _mm256_xor_si256(x, SIGN_BIT)
 }
@@ -305,7 +309,8 @@ pub unsafe fn shift(x: __m256i) -> __m256i {
 /// The argument is assumed to be shifted by 1 << 63 (i.e. x_s = x + 1<<63, where x is the field
 ///   value). The returned value is similarly shifted by 1 << 63 (i.e. we return y_s = y + (1<<63),
 ///   where 0 <= y < FIELD_ORDER).
-#[inline]
+#[cfg_attr(feature = "runtime-simd", inline(always))]
+#[cfg_attr(not(feature = "runtime-simd"), inline)]
 unsafe fn canonicalize_s(x_s: __m256i) -> __m256i {
     // If x >= FIELD_ORDER then corresponding mask bits are all 0; otherwise all 1.
     let mask = _mm256_cmpgt_epi64(SHIFTED_FIELD_ORDER, x_s);
@@ -316,7 +321,8 @@ unsafe fn canonicalize_s(x_s: __m256i) -> __m256i {
 
 /// Addition u64 + u64 -> u64. Assumes that x + y < 2^64 + FIELD_ORDER. The second argument is
 /// pre-shifted by 1 << 63. The result is similarly shifted.
-#[inline]
+#[cfg_attr(feature = "runtime-simd", inline(always))]
+#[cfg_attr(not(feature = "runtime-simd"), inline)]
 unsafe fn add_no_double_overflow_64_64s_s(x: __m256i, y_s: __m256i) -> __m256i {
     let res_wrapped_s = _mm256_add_epi64(x, y_s);
     let mask = _mm256_cmpgt_epi64(y_s, res_wrapped_s); // -1 if overflowed else 0.
@@ -324,7 +330,8 @@ unsafe fn add_no_double_overflow_64_64s_s(x: __m256i, y_s: __m256i) -> __m256i {
     _mm256_add_epi64(res_wrapped_s, wrapback_amt)
 }
 
-#[inline]
+#[cfg_attr(feature = "runtime-simd", inline(always))]
+#[cfg_attr(not(feature = "runtime-simd"), inline)]
 unsafe fn add(x: __m256i, y: __m256i) -> __m256i {
     let y_s = shift(y);
     let res_s = add_no_double_overflow_64_64s_s(x, canonicalize_s(y_s));
@@ -350,7 +357,8 @@ unsafe fn neg(y: __m256i) -> __m256i {
 
 /// Full 64-bit by 64-bit multiplication. This emulated multiplication is 1.33x slower than the
 /// scalar instruction, but may be worth it if we want our data to live in vector registers.
-#[inline]
+#[cfg_attr(feature = "runtime-simd", inline(always))]
+#[cfg_attr(not(feature = "runtime-simd"), inline)]
 unsafe fn mul64_64(x: __m256i, y: __m256i) -> (__m256i, __m256i) {
     // We want to move the high 32 bits to the low position. The multiplication instruction ignores
     // the high 32 bits, so it's ok to just duplicate it into the low position. This duplication can
@@ -391,7 +399,8 @@ unsafe fn mul64_64(x: __m256i, y: __m256i) -> (__m256i, __m256i) {
 }
 
 /// Full 64-bit squaring. This routine is 1.2x faster than the scalar instruction.
-#[inline]
+#[cfg_attr(feature = "runtime-simd", inline(always))]
+#[cfg_attr(not(feature = "runtime-simd"), inline)]
 unsafe fn square64(x: __m256i) -> (__m256i, __m256i) {
     // Get high 32 bits of x. See comment in mul64_64_s.
     let x_hi = _mm256_castps_si256(_mm256_movehdup_ps(_mm256_castsi256_ps(x)));
@@ -417,7 +426,8 @@ unsafe fn square64(x: __m256i) -> (__m256i, __m256i) {
 
 /// Goldilocks addition of a "small" number. `x_s` is pre-shifted by 2**63. `y` is assumed to be <=
 /// `0xffffffff00000000`. The result is shifted by 2**63.
-#[inline]
+#[cfg_attr(feature = "runtime-simd", inline(always))]
+#[cfg_attr(not(feature = "runtime-simd"), inline)]
 unsafe fn add_small_64s_64_s(x_s: __m256i, y: __m256i) -> __m256i {
     let res_wrapped_s = _mm256_add_epi64(x_s, y);
     // 32-bit compare is faster than 64-bit. It's safe as long as x > res_wrapped iff x >> 32 >
@@ -433,7 +443,8 @@ unsafe fn add_small_64s_64_s(x_s: __m256i, y: __m256i) -> __m256i {
 
 /// Goldilocks subtraction of a "small" number. `x_s` is pre-shifted by 2**63. `y` is assumed to be
 /// <= `0xffffffff00000000`. The result is shifted by 2**63.
-#[inline]
+#[cfg_attr(feature = "runtime-simd", inline(always))]
+#[cfg_attr(not(feature = "runtime-simd"), inline)]
 unsafe fn sub_small_64s_64_s(x_s: __m256i, y: __m256i) -> __m256i {
     let res_wrapped_s = _mm256_sub_epi64(x_s, y);
     // 32-bit compare is faster than 64-bit. It's safe as long as res_wrapped > x iff res_wrapped >>
@@ -447,7 +458,8 @@ unsafe fn sub_small_64s_64_s(x_s: __m256i, y: __m256i) -> __m256i {
     _mm256_sub_epi64(res_wrapped_s, wrapback_amt)
 }
 
-#[inline]
+#[cfg_attr(feature = "runtime-simd", inline(always))]
+#[cfg_attr(not(feature = "runtime-simd"), inline)]
 unsafe fn reduce128(x: (__m256i, __m256i)) -> __m256i {
     let (hi0, lo0) = x;
     let lo0_s = shift(lo0);
@@ -459,13 +471,15 @@ unsafe fn reduce128(x: (__m256i, __m256i)) -> __m256i {
 }
 
 /// Multiply two integers modulo FIELD_ORDER.
-#[inline]
+#[cfg_attr(feature = "runtime-simd", inline(always))]
+#[cfg_attr(not(feature = "runtime-simd"), inline)]
 unsafe fn mul(x: __m256i, y: __m256i) -> __m256i {
     reduce128(mul64_64(x, y))
 }
 
 /// Square an integer modulo FIELD_ORDER.
-#[inline]
+#[cfg_attr(feature = "runtime-simd", inline(always))]
+#[cfg_attr(not(feature = "runtime-simd"), inline)]
 unsafe fn square(x: __m256i) -> __m256i {
     reduce128(square64(x))
 }
@@ -497,7 +511,7 @@ unsafe fn interleave2(x: __m256i, y: __m256i) -> (__m256i, __m256i) {
     (a, b)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_feature = "avx2"))]
 mod tests {
     use crate::arch::x86_64::avx2_goldilocks_field::Avx2GoldilocksField;
     use crate::goldilocks_field::GoldilocksField;

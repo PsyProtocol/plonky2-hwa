@@ -235,7 +235,7 @@ pub(crate) fn capacity_up_to_mut<T>(v: &mut Vec<T>, len: usize) -> &mut [MaybeUn
 }
 
 /// Subtrees with at most this many leaves are filled serially by `fill_subtree_batched` when the
-/// hasher batches (`H::BATCH_WIDTH > 1`). Larger subtrees are split in parallel as before.
+/// hasher batches (`H::batch_width() > 1`). Larger subtrees are split in parallel as before.
 const BATCH_SUBTREE_MAX_LEAVES: usize = 256;
 
 /// Number of leaves hashed per task when the whole tree is cap (`digests_buf` is empty).
@@ -282,7 +282,7 @@ pub(crate) fn fill_subtree<F: RichField, H: Hasher<F>>(
     leaves: &[Vec<F>],
 ) -> H::Hash {
     assert_eq!(leaves.len(), digests_buf.len() / 2 + 1);
-    if H::BATCH_WIDTH > 1 && leaves.len() <= BATCH_SUBTREE_MAX_LEAVES {
+    if H::batch_width() > 1 && leaves.len() <= BATCH_SUBTREE_MAX_LEAVES {
         fill_subtree_batched::<F, H>(digests_buf, leaves)
     } else if digests_buf.is_empty() {
         H::hash_or_noop(&leaves[0])
@@ -319,7 +319,7 @@ pub(crate) fn fill_digests_buf<F: RichField, H: Hasher<F>>(
     // `blah` chunks as opposed to chunks _of_ `blah`.)
     if digests_buf.is_empty() {
         debug_assert_eq!(cap_buf.len(), leaves.len());
-        if H::BATCH_WIDTH > 1 {
+        if H::batch_width() > 1 {
             cap_buf
                 .par_chunks_mut(BATCH_CAP_CHUNK)
                 .zip(leaves.par_chunks(BATCH_CAP_CHUNK))

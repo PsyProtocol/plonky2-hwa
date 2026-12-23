@@ -75,7 +75,8 @@ unsafe impl PackedField for Avx512GoldilocksField {
 
 impl Add<Self> for Avx512GoldilocksField {
     type Output = Self;
-    #[inline]
+    #[cfg_attr(feature = "runtime-simd", inline(always))]
+    #[cfg_attr(not(feature = "runtime-simd"), inline)]
     fn add(self, rhs: Self) -> Self {
         Self::new(unsafe { add(self.get(), rhs.get()) })
     }
@@ -144,7 +145,8 @@ impl From<GoldilocksField> for Avx512GoldilocksField {
 
 impl Mul<Self> for Avx512GoldilocksField {
     type Output = Self;
-    #[inline]
+    #[cfg_attr(feature = "runtime-simd", inline(always))]
+    #[cfg_attr(not(feature = "runtime-simd"), inline)]
     fn mul(self, rhs: Self) -> Self {
         Self::new(unsafe { mul(self.get(), rhs.get()) })
     }
@@ -192,7 +194,8 @@ impl Product for Avx512GoldilocksField {
 }
 
 impl Square for Avx512GoldilocksField {
-    #[inline]
+    #[cfg_attr(feature = "runtime-simd", inline(always))]
+    #[cfg_attr(not(feature = "runtime-simd"), inline)]
     fn square(&self) -> Self {
         Self::new(unsafe { square(self.get()) })
     }
@@ -242,13 +245,15 @@ impl Sum for Avx512GoldilocksField {
 const FIELD_ORDER: __m512i = unsafe { transmute([GoldilocksField::ORDER; 8]) };
 const EPSILON: __m512i = unsafe { transmute([GoldilocksField::ORDER.wrapping_neg(); 8]) };
 
-#[inline]
+#[cfg_attr(feature = "runtime-simd", inline(always))]
+#[cfg_attr(not(feature = "runtime-simd"), inline)]
 unsafe fn canonicalize(x: __m512i) -> __m512i {
     let mask = _mm512_cmpge_epu64_mask(x, FIELD_ORDER);
     _mm512_mask_sub_epi64(x, mask, x, FIELD_ORDER)
 }
 
-#[inline]
+#[cfg_attr(feature = "runtime-simd", inline(always))]
+#[cfg_attr(not(feature = "runtime-simd"), inline)]
 unsafe fn add_no_double_overflow_64_64(x: __m512i, y: __m512i) -> __m512i {
     let res_wrapped = _mm512_add_epi64(x, y);
     let mask = _mm512_cmplt_epu64_mask(res_wrapped, y); // mask set if add overflowed
@@ -256,7 +261,8 @@ unsafe fn add_no_double_overflow_64_64(x: __m512i, y: __m512i) -> __m512i {
     res
 }
 
-#[inline]
+#[cfg_attr(feature = "runtime-simd", inline(always))]
+#[cfg_attr(not(feature = "runtime-simd"), inline)]
 unsafe fn sub_no_double_overflow_64_64(x: __m512i, y: __m512i) -> __m512i {
     let mask = _mm512_cmplt_epu64_mask(x, y); // mask set if sub will underflow (x < y)
     let res_wrapped = _mm512_sub_epi64(x, y);
@@ -264,7 +270,8 @@ unsafe fn sub_no_double_overflow_64_64(x: __m512i, y: __m512i) -> __m512i {
     res
 }
 
-#[inline]
+#[cfg_attr(feature = "runtime-simd", inline(always))]
+#[cfg_attr(not(feature = "runtime-simd"), inline)]
 unsafe fn add(x: __m512i, y: __m512i) -> __m512i {
     add_no_double_overflow_64_64(x, canonicalize(y))
 }
@@ -281,7 +288,8 @@ unsafe fn neg(y: __m512i) -> __m512i {
 
 const LO_32_BITS_MASK: __mmask16 = unsafe { transmute(0b0101010101010101u16) };
 
-#[inline]
+#[cfg_attr(feature = "runtime-simd", inline(always))]
+#[cfg_attr(not(feature = "runtime-simd"), inline)]
 unsafe fn mul64_64(x: __m512i, y: __m512i) -> (__m512i, __m512i) {
     // We want to move the high 32 bits to the low position. The multiplication instruction ignores
     // the high 32 bits, so it's ok to just duplicate it into the low position. This duplication can
@@ -321,7 +329,8 @@ unsafe fn mul64_64(x: __m512i, y: __m512i) -> (__m512i, __m512i) {
     (res_hi, res_lo)
 }
 
-#[inline]
+#[cfg_attr(feature = "runtime-simd", inline(always))]
+#[cfg_attr(not(feature = "runtime-simd"), inline)]
 unsafe fn square64(x: __m512i) -> (__m512i, __m512i) {
     // Get high 32 bits of x. See comment in mul64_64_s.
     let x_hi = _mm512_castps_si512(_mm512_movehdup_ps(_mm512_castsi512_ps(x)));
@@ -345,7 +354,8 @@ unsafe fn square64(x: __m512i) -> (__m512i, __m512i) {
     (res_hi, res_lo)
 }
 
-#[inline]
+#[cfg_attr(feature = "runtime-simd", inline(always))]
+#[cfg_attr(not(feature = "runtime-simd"), inline)]
 unsafe fn reduce128(x: (__m512i, __m512i)) -> __m512i {
     let (hi0, lo0) = x;
     let hi_hi0 = _mm512_srli_epi64::<32>(hi0);
@@ -355,12 +365,14 @@ unsafe fn reduce128(x: (__m512i, __m512i)) -> __m512i {
     lo2
 }
 
-#[inline]
+#[cfg_attr(feature = "runtime-simd", inline(always))]
+#[cfg_attr(not(feature = "runtime-simd"), inline)]
 unsafe fn mul(x: __m512i, y: __m512i) -> __m512i {
     reduce128(mul64_64(x, y))
 }
 
-#[inline]
+#[cfg_attr(feature = "runtime-simd", inline(always))]
+#[cfg_attr(not(feature = "runtime-simd"), inline)]
 unsafe fn square(x: __m512i) -> __m512i {
     reduce128(square64(x))
 }
@@ -397,7 +409,14 @@ unsafe fn interleave4(x: __m512i, y: __m512i) -> (__m512i, __m512i) {
     (a, b)
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    target_feature = "avx512f",
+    target_feature = "avx512dq",
+    target_feature = "avx512bw",
+    target_feature = "avx512cd",
+    target_feature = "avx512vl"
+))]
 mod tests {
     use crate::arch::x86_64::avx512_goldilocks_field::Avx512GoldilocksField;
     use crate::goldilocks_field::GoldilocksField;

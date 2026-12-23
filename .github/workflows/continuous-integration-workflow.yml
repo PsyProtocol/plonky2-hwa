@@ -59,6 +59,19 @@ jobs:
           CARGO_INCREMENTAL: 1
           RUST_BACKTRACE: 1
 
+  runtime-simd:
+    name: CPU SIMD and proof interoperability
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    if: "! contains(toJSON(github.event.commits.*.message), '[skip-ci]')"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2025-09-20
+      - uses: Swatinem/rust-cache@v2
+      - run: bash plonky2/formal/check_cpu.sh core
+
   wasm:
     name: Check wasm32 compatibility
     runs-on: ubuntu-latest

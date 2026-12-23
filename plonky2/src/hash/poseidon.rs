@@ -21,6 +21,10 @@ use crate::iop::target::{BoolTarget, Target};
 use crate::plonk::circuit_builder::CircuitBuilder;
 use crate::plonk::config::{AlgebraicHasher, Hasher};
 
+#[cfg(all(feature = "runtime-simd", target_arch = "x86_64", not(feature = "cuda")))]
+#[path = "runtime_simd.rs"]
+mod runtime_simd;
+
 pub const SPONGE_RATE: usize = 8;
 pub const SPONGE_CAPACITY: usize = 4;
 pub const SPONGE_WIDTH: usize = SPONGE_RATE + SPONGE_CAPACITY;
@@ -1003,12 +1007,20 @@ fn ambiguous_below<F: RichField>() -> u64 {
 
 /// `PoseidonHash::hash_or_noop` for many inputs, `P::WIDTH` at a time. Bit-for-bit identical to
 /// the scalar function for every input.
+#[cfg_attr(
+    all(feature = "runtime-simd", target_arch = "x86_64", not(feature = "cuda")),
+    inline(always)
+)]
 pub fn hash_or_noop_batch_packed<F: RichField, P: PackedField<Scalar = F>>(
     inputs: &[Vec<F>],
 ) -> Vec<HashOut<F>> {
     hash_or_noop_batch_packed_with::<F, P>(inputs, ambiguous_below::<F>())
 }
 
+#[cfg_attr(
+    all(feature = "runtime-simd", target_arch = "x86_64", not(feature = "cuda")),
+    inline(always)
+)]
 pub(crate) fn hash_or_noop_batch_packed_with<F: RichField, P: PackedField<Scalar = F>>(
     inputs: &[Vec<F>],
     ambiguous_below: u64,
@@ -1060,12 +1072,20 @@ pub(crate) fn hash_or_noop_batch_packed_with<F: RichField, P: PackedField<Scalar
 
 /// `PoseidonHash::two_to_one` for consecutive pairs of `inputs`, `P::WIDTH` pairs at a time.
 /// Bit-for-bit identical to the scalar function for every input.
+#[cfg_attr(
+    all(feature = "runtime-simd", target_arch = "x86_64", not(feature = "cuda")),
+    inline(always)
+)]
 pub fn two_to_one_batch_packed<F: RichField, P: PackedField<Scalar = F>>(
     inputs: &[HashOut<F>],
 ) -> Vec<HashOut<F>> {
     two_to_one_batch_packed_with::<F, P>(inputs, ambiguous_below::<F>())
 }
 
+#[cfg_attr(
+    all(feature = "runtime-simd", target_arch = "x86_64", not(feature = "cuda")),
+    inline(always)
+)]
 pub(crate) fn two_to_one_batch_packed_with<F: RichField, P: PackedField<Scalar = F>>(
     inputs: &[HashOut<F>],
     ambiguous_below: u64,
@@ -1194,7 +1214,17 @@ impl<F: RichField> Hasher<F> for PoseidonHash {
 
     const BATCH_WIDTH: usize = <<F as Packable>::Packing as PackedField>::WIDTH;
 
+    #[cfg(all(feature = "runtime-simd", target_arch = "x86_64", not(feature = "cuda")))]
+    fn batch_width() -> usize {
+        runtime_simd::x86::kernels::<F>()
+            .map_or(<Self as Hasher<F>>::BATCH_WIDTH, |k| k.width)
+    }
+
     fn hash_or_noop_batch(inputs: &[Vec<F>]) -> Vec<Self::Hash> {
+        #[cfg(all(feature = "runtime-simd", target_arch = "x86_64", not(feature = "cuda")))]
+        if let Some(kernels) = runtime_simd::x86::kernels::<F>() {
+            return kernels.leaves(inputs);
+        }
         if <Self as Hasher<F>>::BATCH_WIDTH > 1 {
             hash_or_noop_batch_packed::<F, <F as Packable>::Packing>(inputs)
         } else {
@@ -1203,6 +1233,10 @@ impl<F: RichField> Hasher<F> for PoseidonHash {
     }
 
     fn two_to_one_batch(inputs: &[Self::Hash]) -> Vec<Self::Hash> {
+        #[cfg(all(feature = "runtime-simd", target_arch = "x86_64", not(feature = "cuda")))]
+        if let Some(kernels) = runtime_simd::x86::kernels::<F>() {
+            return kernels.parents(inputs);
+        }
         if <Self as Hasher<F>>::BATCH_WIDTH > 1 {
             two_to_one_batch_packed::<F, <F as Packable>::Packing>(inputs)
         } else {
