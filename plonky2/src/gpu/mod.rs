@@ -889,10 +889,16 @@ impl Pinned {
             log::error!("plonky2 GPU: cudaFreeHost failed with {code}; keeping {} pinned bytes", self.len * 8);
             return;
         }
-        PINNED_BYTES.fetch_sub(self.len as u64 * 8, Ordering::Relaxed);
-        record_pinned_call("cudaFreeHost", &PINNED_FREES, self.cause, self.len * 8, started);
+        self.clear_freed(started);
+    }
+
+    /// Empties the buffer before logging, so a panic cannot leave the freed pointer behind.
+    fn clear_freed(&mut self, started: Instant) {
+        let bytes = self.len * 8;
         self.ptr = core::ptr::null_mut();
         self.len = 0;
+        PINNED_BYTES.fetch_sub(bytes as u64, Ordering::Relaxed);
+        record_pinned_call("cudaFreeHost", &PINNED_FREES, self.cause, bytes, started);
     }
 }
 
@@ -4403,6 +4409,41 @@ mod pool_tests {
         let mut buffer = Pinned { ptr: not_pinned.as_mut_ptr(), len: 4, cause: PinnedCause::Growth };
         buffer.release();
         assert_eq!((buffer.ptr.is_null(), buffer.len), (false, 4));
+    }
+
+    std::thread_local! {
+        static PANIC_ON_FREE_LOG: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    }
+
+    struct PanicOnFreeLog;
+
+    impl log::Log for PanicOnFreeLog {
+        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            if PANIC_ON_FREE_LOG.get() && record.args().to_string().contains("cudaFreeHost") {
+                panic!("logger failed");
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    #[test]
+    fn a_panicking_free_log_leaves_the_buffer_empty() {
+        log::set_logger(&PanicOnFreeLog).expect("no other test installs a logger");
+        log::set_max_level(log::LevelFilter::Info);
+        let len = PINNED_LOG_BYTES / 8;
+        PINNED_BYTES.fetch_add(PINNED_LOG_BYTES as u64, Ordering::Relaxed);
+        // Never dereferenced: the CUDA free has already happened at this point.
+        let mut buffer = Pinned { ptr: core::ptr::NonNull::dangling().as_ptr(), len, cause: PinnedCause::Growth };
+        PANIC_ON_FREE_LOG.set(true);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| buffer.clear_freed(Instant::now())));
+        PANIC_ON_FREE_LOG.set(false);
+        assert!(unwound.is_err(), "the free of a large buffer is logged");
+        assert_eq!((buffer.ptr.is_null(), buffer.len), (true, 0));
     }
 
     #[test]
