@@ -17,8 +17,9 @@
 //! lock for upload, kernels and the synchronous download into its own set. The lock is released
 //! once the device work is complete; the plonky2 `MerkleTree` is rebuilt outside the lock from the
 //! claimed set, which returns to the pool only after the rebuild (a guard also returns it on
-//! panic). Later commitments therefore never overwrite data still being rebuilt, and pinned host
-//! memory is bounded by pool size x the largest commitment seen. The lock does not coordinate with
+//! panic). Later commitments therefore never overwrite data still being rebuilt. Returned sets keep
+//! at most `PLONKY2_GPU_OUTPUT_BUFFER_BYTES` (default 4 GiB) of pinned memory in total, and a
+//! refused leaf lease never leaves its leaf buffer behind. The lock does not coordinate with
 //! other processes (another proxy, or the Go Groth16 backend) sharing the same GPU.
 
 use std::string::String;
@@ -539,7 +540,7 @@ extern "C" {
 }
 
 /// Lab-only fault injection (feature `gpu-fault-injection`): `PLONKY2_GPU_FAULT` selects
-/// `run_error`, `d2h_inflight_error`, `d2h_inflight_sync_fail`, `rebuild_panic`, or
+/// `run_error`, `d2h_inflight_error`, `d2h_inflight_sync_fail`, `d2h_inflight_panic`, `rebuild_panic`, or
 /// `oom_after_d2h_coeffs`. Setting `PLONKY2_GPU_FAULT_RESTAGE_FAIL=1` alongside
 /// `oom_after_d2h_coeffs` also injects an OOM error during the retry input re-stage
 /// (`oom_restage_error_hits`).
@@ -749,10 +750,89 @@ impl Drop for DeviceBuffer {
     }
 }
 
+/// Why a page-locked buffer is allocated or freed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PinnedCause {
+    /// First allocation, growth to a larger size, or teardown.
+    Growth,
+    /// The returned output sets were over their byte budget.
+    OverBudget,
+    /// The leaf lease was refused.
+    LeaseRefused,
+}
+
+/// `cudaMallocHost` or `cudaFreeHost` calls: how many, their bytes and their wall time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PinnedCalls {
+    pub count: u64,
+    pub bytes: u64,
+    pub ns: u64,
+}
+
+/// [`PinnedCalls`] by cause; an allocation takes the cause of the free it replaces.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PinnedCallsByCause {
+    pub growth: PinnedCalls,
+    pub over_budget: PinnedCalls,
+    pub lease_refused: PinnedCalls,
+}
+
+struct PinnedCounters {
+    count: AtomicU64,
+    bytes: AtomicU64,
+    ns: AtomicU64,
+}
+
+impl PinnedCounters {
+    const fn new() -> Self {
+        Self { count: AtomicU64::new(0), bytes: AtomicU64::new(0), ns: AtomicU64::new(0) }
+    }
+
+    fn load(&self) -> PinnedCalls {
+        PinnedCalls {
+            count: self.count.load(Ordering::Relaxed),
+            bytes: self.bytes.load(Ordering::Relaxed),
+            ns: self.ns.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Indexed by [`PinnedCause`].
+static PINNED_ALLOCS: [PinnedCounters; 3] = [const { PinnedCounters::new() }; 3];
+static PINNED_FREES: [PinnedCounters; 3] = [const { PinnedCounters::new() }; 3];
+
+/// Calls on buffers at least this large are also logged one by one.
+const PINNED_LOG_BYTES: usize = 256 << 20;
+
+fn record_pinned_call(call: &str, counters: &[PinnedCounters; 3], cause: PinnedCause, bytes: usize, started: Instant) {
+    let elapsed = started.elapsed();
+    let counter = &counters[cause as usize];
+    counter.count.fetch_add(1, Ordering::Relaxed);
+    counter.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+    counter.ns.fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
+    if bytes >= PINNED_LOG_BYTES {
+        log::info!(
+            "plonky2 GPU {call}: bytes={bytes} elapsed_ms={:.1} cause={cause:?} pinned_bytes={}",
+            elapsed.as_secs_f64() * 1e3,
+            PINNED_BYTES.load(Ordering::Relaxed)
+        );
+    }
+}
+
+fn pinned_calls_by_cause(counters: &[PinnedCounters; 3]) -> PinnedCallsByCause {
+    PinnedCallsByCause {
+        growth: counters[PinnedCause::Growth as usize].load(),
+        over_budget: counters[PinnedCause::OverBudget as usize].load(),
+        lease_refused: counters[PinnedCause::LeaseRefused as usize].load(),
+    }
+}
+
 /// Growable page-locked host buffer.
 struct Pinned {
     ptr: *mut u64,
     len: usize,
+    /// Why this buffer was last given up; charged to its free and to the next allocation.
+    cause: PinnedCause,
 }
 
 // Only touched while holding the backend lock.
@@ -760,7 +840,16 @@ unsafe impl Send for Pinned {}
 
 impl Pinned {
     const fn empty() -> Self {
-        Self { ptr: core::ptr::null_mut(), len: 0 }
+        Self { ptr: core::ptr::null_mut(), len: 0, cause: PinnedCause::Growth }
+    }
+
+    /// Moves the allocation out for release, leaving an empty buffer that remembers `cause`.
+    fn give_up(&mut self, cause: PinnedCause) -> Self {
+        if self.ptr.is_null() {
+            return Self::empty();
+        }
+        self.cause = cause;
+        core::mem::replace(self, Self { cause, ..Self::empty() })
     }
 
     fn as_slice(&self) -> &[u64] {
@@ -774,24 +863,36 @@ impl Pinned {
     fn ensure(&mut self, len: usize) -> GpuResult<&mut [u64]> {
         if self.len < len {
             self.release();
+            if !self.ptr.is_null() {
+                return Err(GpuError::fatal("a pinned buffer that could not be freed cannot grow"));
+            }
             let mut p = core::ptr::null_mut();
+            let started = Instant::now();
             cuda(unsafe { ffi::cudaMallocHost(&mut p, len * 8) }, "cudaMallocHost")?;
             self.ptr = p as *mut u64;
             self.len = len;
             let now = PINNED_BYTES.fetch_add(len as u64 * 8, Ordering::Relaxed) + len as u64 * 8;
             PINNED_PEAK.fetch_max(now, Ordering::Relaxed);
-            log::info!("plonky2 GPU pinned host buffers now {now} bytes (grew one buffer to {} bytes)", len * 8);
+            record_pinned_call("cudaMallocHost", &PINNED_ALLOCS, self.cause, len * 8, started);
+            self.cause = PinnedCause::Growth;
         }
         Ok(unsafe { core::slice::from_raw_parts_mut(self.ptr, len) })
     }
 
     fn release(&mut self) {
-        if !self.ptr.is_null() {
-            PINNED_BYTES.fetch_sub(self.len as u64 * 8, Ordering::Relaxed);
-            unsafe { ffi::cudaFreeHost(self.ptr as *mut c_void) };
-            self.ptr = core::ptr::null_mut();
-            self.len = 0;
+        if self.ptr.is_null() {
+            return;
         }
+        let started = Instant::now();
+        let code = unsafe { ffi::cudaFreeHost(self.ptr as *mut c_void) };
+        if code != 0 {
+            log::error!("plonky2 GPU: cudaFreeHost failed with {code}; keeping {} pinned bytes", self.len * 8);
+            return;
+        }
+        PINNED_BYTES.fetch_sub(self.len as u64 * 8, Ordering::Relaxed);
+        record_pinned_call("cudaFreeHost", &PINNED_FREES, self.cause, self.len * 8, started);
+        self.ptr = core::ptr::null_mut();
+        self.len = 0;
     }
 }
 
@@ -1191,6 +1292,25 @@ struct OutputSet {
     input: Pinned,
 }
 
+impl OutputSet {
+    fn pinned_bytes(&self) -> usize {
+        (self.leaves.len + self.digests.len + self.input.len) * 8
+    }
+
+    /// Takes the largest buffers out of the set until it holds at most `max_bytes`.
+    fn take_buffers_over(&mut self, max_bytes: usize) -> Vec<Pinned> {
+        let mut taken = Vec::new();
+        while self.pinned_bytes() > max_bytes {
+            let Some(largest) = [&mut self.leaves, &mut self.digests, &mut self.input].into_iter().max_by_key(|b| b.len)
+            else {
+                break;
+            };
+            taken.push(largest.give_up(PinnedCause::OverBudget));
+        }
+        taken
+    }
+}
+
 struct PoolState {
     free: Vec<OutputSet>,
     closed: bool,
@@ -1199,6 +1319,8 @@ struct PoolState {
 /// Bounded pool of output sets; a claimed set is owned by one commitment until it is rebuilt.
 struct Pool {
     size: usize,
+    /// Most pinned bytes the returned sets keep (`PLONKY2_GPU_OUTPUT_BUFFER_BYTES`).
+    byte_budget: usize,
     state: Mutex<PoolState>,
     returned: Condvar,
 }
@@ -1206,12 +1328,15 @@ struct Pool {
 struct OutputGuard {
     set: Option<OutputSet>,
     pool: &'static Pool,
+    /// A commitment whose leaf lease was refused must not keep the leaf buffer it grew.
+    is_lease_refused: bool,
 }
 
 impl Pool {
-    fn new(size: usize) -> Self {
+    fn new(size: usize, byte_budget: usize) -> Self {
         Self {
             size,
+            byte_budget,
             state: Mutex::new(PoolState {
                 free: (0..size)
                     .map(|_| OutputSet { leaves: Pinned::empty(), digests: Pinned::empty(), input: Pinned::empty() })
@@ -1230,7 +1355,7 @@ impl Pool {
                 return None;
             }
             if let Some(set) = state.free.pop() {
-                return Some(OutputGuard { set: Some(set), pool: self });
+                return Some(OutputGuard { set: Some(set), pool: self, is_lease_refused: false });
             }
             #[cfg(feature = "gpu-fault-injection")]
             fault_injection::notify_pool_waiter_entered();
@@ -1260,14 +1385,23 @@ impl OutputGuard {
 
 impl Drop for OutputGuard {
     fn drop(&mut self) {
-        if let Some(set) = self.set.take() {
+        if let Some(mut set) = self.set.take() {
+            let mut excess = Vec::new();
+            if self.is_lease_refused {
+                excess.push(set.leaves.give_up(PinnedCause::LeaseRefused));
+            }
             let mut state = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            let idle: usize = state.free.iter().map(OutputSet::pinned_bytes).sum();
+            excess.extend(set.take_buffers_over(self.pool.byte_budget.saturating_sub(idle)));
             state.free.push(set);
             drop(state);
             self.pool.returned.notify_one();
+            excess.iter_mut().for_each(Pinned::release);
         }
     }
 }
+
+const DEFAULT_OUTPUT_BUFFER_BYTES: usize = 4 << 30;
 
 struct Backend {
     min_lde_rows: usize,
@@ -2083,6 +2217,11 @@ pub struct GpuStats {
     /// Page-locked host memory currently held by the backend, and its peak.
     pub pinned_bytes: u64,
     pub pinned_peak_bytes: u64,
+    pub pinned_allocs: PinnedCallsByCause,
+    pub pinned_frees: PinnedCallsByCause,
+    /// Pinned bytes the returned output sets hold now, and their budget.
+    pub idle_output_bytes: u64,
+    pub output_buffer_budget_bytes: u64,
     /// Output buffer sets: pool size and how many are free right now.
     pub pool_size: u64,
     pub pool_free: u64,
@@ -2158,6 +2297,13 @@ pub fn stats() -> GpuStats {
         rebuild_ns: REBUILD_NS.load(Ordering::Relaxed),
         pinned_bytes: PINNED_BYTES.load(Ordering::Relaxed),
         pinned_peak_bytes: PINNED_PEAK.load(Ordering::Relaxed),
+        pinned_allocs: pinned_calls_by_cause(&PINNED_ALLOCS),
+        pinned_frees: pinned_calls_by_cause(&PINNED_FREES),
+        idle_output_bytes: BACKEND.get().and_then(|b| b.as_ref()).map_or(0, |b| {
+            let state = b.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.free.iter().map(OutputSet::pinned_bytes).sum::<usize>() as u64
+        }),
+        output_buffer_budget_bytes: BACKEND.get().and_then(|b| b.as_ref()).map_or(0, |b| b.pool.byte_budget as u64),
         pool_size: BACKEND.get().and_then(|b| b.as_ref()).map_or(0, |b| b.pool.size as u64),
         pool_free: BACKEND.get().and_then(|b| b.as_ref()).map_or(0, |b| b.pool.state.lock().map_or(0, |s| s.free.len() as u64)),
         leases_granted: leaf_stat(|p| p.granted.load(Ordering::Relaxed)),
@@ -2221,6 +2367,10 @@ fn backend() -> Option<&'static Backend> {
                 .and_then(|v| v.parse().ok())
                 .filter(|&n: &usize| n >= 1)
                 .unwrap_or_else(|| commit_lanes().max(2));
+            let buffer_bytes = std::env::var("PLONKY2_GPU_OUTPUT_BUFFER_BYTES")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(DEFAULT_OUTPUT_BUFFER_BYTES);
             log::info!(
                 "plonky2 GPU backend enabled: device 0 of CUDA_VISIBLE_DEVICES={:?}, min LDE rows {min_lde_rows}, \
                  {buffers} output buffer sets, twiddles up to 2^{MAX_LG}",
@@ -2248,7 +2398,7 @@ fn backend() -> Option<&'static Backend> {
                     retired: false,
                     q: quotient::QuotientBufs::new(),
                 }),
-                pool: Pool::new(buffers),
+                pool: Pool::new(buffers, buffer_bytes),
             })
         })
         .as_ref()
@@ -2570,6 +2720,26 @@ fn restage_host_input_for_oom_retry<F: RichField>(
     range("gpu:restage", || stage_host_input(set, input, cols, lg_n, rate_bits))
 }
 
+/// Leaks the lane and every buffer its transfers may still write, and stops using the GPU.
+fn quarantine_unconfirmed(
+    b: &Backend,
+    held: HeldLane,
+    out: OutputGuard,
+    lease: Option<leaf_pool::Lease>,
+    kept: KeptGuard,
+) {
+    mark_proof_sync_failed();
+    QUARANTINED.fetch_add(1, Ordering::Relaxed);
+    log::error!("plonky2 GPU: could not confirm device idle after an error; quarantining lane and buffers");
+    FAILED.store(true, Ordering::SeqCst);
+    b.pool.close();
+    held.quarantine();
+    EXTRA_LANES.close();
+    out.quarantine();
+    core::mem::forget(lease);
+    core::mem::forget(kept);
+}
+
 /// Commits to `input` on the GPU.
 #[allow(clippy::type_complexity)]
 fn commit_input<F: RichField, H: Hasher<F>>(
@@ -2622,6 +2792,7 @@ fn commit_input<F: RichField, H: Hasher<F>>(
         return Err("gpu_failed_earlier");
     };
     let buf_wait = buf_wait_start.elapsed().as_secs_f64();
+    out.is_lease_refused = in_proof() && !device_leaves && b.leaf_pool.is_some() && lease_ptr.is_none();
 
     // 1b. Stage host inputs into the set's pinned staging outside the GPU lock when applicable.
     let pre_canon = match stage_host_input(
@@ -2659,58 +2830,71 @@ fn commit_input<F: RichField, H: Hasher<F>>(
         return Err("gpu_failed_earlier");
     };
     let lock_wait = wait.elapsed().as_secs_f64();
-    let mut result = range("gpu:device", || {
-        run(held.lane(), out.set.as_mut().expect("claimed"), &mut kept, pre_canon, lease_ptr, &input, cols, lg_n, rate_bits, salt_seed, cap_height, capture_role)
-    });
     // Track whether idle confirmation was already checked on the OOM path so we never invoke
     // `confirm_device_idle_after_error` twice for the same failure.
     let mut idle_checked: Option<bool> = None;
-    // Out of device memory while growing buffers: confirm device idle while keeping the lane
-    // held, drop quotient/rep-map caches, re-stage overwritten host input, and try once more.
-    if result.as_ref().is_err_and(GpuError::is_oom) {
-        let idle = confirm_device_idle_after_error();
-        if !idle {
-            idle_checked = Some(false);
-        } else {
-            unsafe { ffi::cudaGetLastError() };
-            release_oom_caches(b, &mut held);
-            // D2H coefficients write into `out.set.input` for `values_in` commitments, so the
-            // failed attempt may have overwritten the staged evaluations/witness before OOM.
-            match restage_host_input_for_oom_retry(
-                out.set.as_mut().expect("claimed"),
-                pre_canon,
-                values_in,
-                &input,
-                cols,
-                lg_n,
-                rate_bits,
-            ) {
-                Ok(retry_pre_canon) => {
-                    OOM_RETRIES.fetch_add(1, Ordering::Relaxed);
-                    result = range("gpu:device", || {
-                        run(
-                            held.lane(),
-                            out.set.as_mut().expect("claimed"),
-                            &mut kept,
-                            retry_pre_canon,
-                            lease_ptr,
-                            &input,
-                            cols,
-                            lg_n,
-                            rate_bits,
-                            salt_seed,
-                            cap_height,
-                            capture_role,
-                        )
-                    });
-                }
-                Err(stage_err) => {
-                    idle_checked = Some(true);
-                    result = Err(stage_err);
+    // A panic here unwinds with transfers possibly in flight: check the device before anything drops.
+    let attempted = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+        let mut result = range("gpu:device", || {
+            run(held.lane(), out.set.as_mut().expect("claimed"), &mut kept, pre_canon, lease_ptr, &input, cols, lg_n, rate_bits, salt_seed, cap_height, capture_role)
+        });
+        // Out of device memory while growing buffers: confirm device idle while keeping the lane
+        // held, drop quotient/rep-map caches, re-stage overwritten host input, and try once more.
+        if result.as_ref().is_err_and(GpuError::is_oom) {
+            let idle = confirm_device_idle_after_error();
+            if !idle {
+                idle_checked = Some(false);
+            } else {
+                unsafe { ffi::cudaGetLastError() };
+                release_oom_caches(b, &mut held);
+                // D2H coefficients write into `out.set.input` for `values_in` commitments, so the
+                // failed attempt may have overwritten the staged evaluations/witness before OOM.
+                match restage_host_input_for_oom_retry(
+                    out.set.as_mut().expect("claimed"),
+                    pre_canon,
+                    values_in,
+                    &input,
+                    cols,
+                    lg_n,
+                    rate_bits,
+                ) {
+                    Ok(retry_pre_canon) => {
+                        OOM_RETRIES.fetch_add(1, Ordering::Relaxed);
+                        result = range("gpu:device", || {
+                            run(
+                                held.lane(),
+                                out.set.as_mut().expect("claimed"),
+                                &mut kept,
+                                retry_pre_canon,
+                                lease_ptr,
+                                &input,
+                                cols,
+                                lg_n,
+                                rate_bits,
+                                salt_seed,
+                                cap_height,
+                                capture_role,
+                            )
+                        });
+                    }
+                    Err(stage_err) => {
+                        idle_checked = Some(true);
+                        result = Err(stage_err);
+                    }
                 }
             }
         }
-    }
+        result
+    }));
+    let result = match attempted {
+        Ok(result) => result,
+        Err(panic) => {
+            if !confirm_device_idle_after_error() {
+                quarantine_unconfirmed(b, held, out, lease, kept);
+            }
+            std::panic::resume_unwind(panic)
+        }
+    };
 
     match result {
         Ok((leaves_flat_len, digests_len, cap_len, exec_s, device, dev_digests, coeffs_deferred)) => {
@@ -2793,16 +2977,7 @@ fn commit_input<F: RichField, H: Hasher<F>>(
                 drop(kept);
             } else {
                 // Sync failed: do not return the lane or output/lease/kept buffers to any pool.
-                mark_proof_sync_failed();
-                QUARANTINED.fetch_add(1, Ordering::Relaxed);
-                log::error!("plonky2 GPU: could not confirm device idle after an error; quarantining lane and buffers");
-                FAILED.store(true, Ordering::SeqCst);
-                b.pool.close();
-                held.quarantine();
-                EXTRA_LANES.close();
-                out.quarantine();
-                core::mem::forget(lease);
-                core::mem::forget(kept);
+                quarantine_unconfirmed(b, held, out, lease, kept);
             }
             GPU_ERRORS.fetch_add(1, Ordering::Relaxed);
             log::error!("plonky2 GPU commitment failed, falling back to CPU for the rest of the process: {}", e.message());
@@ -2843,7 +3018,7 @@ fn fail_backend(b: &Backend) {
 fn confirm_device_idle_after_error() -> bool {
     #[cfg(feature = "gpu-fault-injection")]
     if fault_injection::is_armed()
-        && std::env::var("PLONKY2_GPU_FAULT").ok().as_deref() == Some("d2h_inflight_sync_fail")
+        && matches!(std::env::var("PLONKY2_GPU_FAULT").as_deref(), Ok("d2h_inflight_sync_fail" | "d2h_inflight_panic"))
     {
         fault_injection::SYNC_FAIL_CONFIRM_HITS.fetch_add(1, Ordering::SeqCst);
         return false;
@@ -3188,6 +3363,10 @@ fn run<F: RichField>(
             "D2H leaves (async)",
         )?;
         // Lab: fail while the async download is submitted but not yet confirmed complete.
+        #[cfg(feature = "gpu-fault-injection")]
+        if inject("d2h_inflight_panic") {
+            panic!("injected panic with the leaf download in flight");
+        }
         #[cfg(feature = "gpu-fault-injection")]
         if inject("d2h_inflight_error") || inject("d2h_inflight_sync_fail") {
             fault_injection::arm_and_wait_for_pool_waiter();
@@ -4173,7 +4352,7 @@ mod pool_tests {
     use super::*;
 
     fn pool(n: usize) -> &'static Pool {
-        Box::leak(Box::new(Pool::new(n)))
+        Box::leak(Box::new(Pool::new(n, DEFAULT_OUTPUT_BUFFER_BYTES)))
     }
 
     fn free(p: &Pool) -> usize {
@@ -4193,6 +4372,37 @@ mod pool_tests {
         let extra = Box::leak(Box::new(ExtraLanePool::new()));
         let failed = Box::leak(Box::new(AtomicBool::new(false)));
         (main_state, extra, failed)
+    }
+
+    #[test]
+    fn returned_sets_share_one_byte_budget() {
+        if !gpu_available() {
+            return;
+        }
+        let p: &'static Pool = Box::leak(Box::new(Pool::new(2, 3072 * 8)));
+        let mut a = p.acquire().expect("first set");
+        let mut b = p.acquire().expect("second set");
+        for guard in [&mut a, &mut b] {
+            let set = guard.set.as_mut().expect("claimed");
+            set.leaves.ensure(2048).expect("leaves");
+            set.digests.ensure(512).expect("digests");
+        }
+        drop(a);
+        drop(b);
+        let state = p.state.lock().unwrap();
+        let kept: Vec<(usize, usize)> = state.free.iter().map(|s| (s.leaves.len, s.digests.len)).collect();
+        assert_eq!(kept, [(2048, 512), (0, 512)]);
+    }
+
+    #[test]
+    fn a_failed_host_free_keeps_the_buffer() {
+        if !gpu_available() {
+            return;
+        }
+        let mut not_pinned = vec![0u64; 4];
+        let mut buffer = Pinned { ptr: not_pinned.as_mut_ptr(), len: 4, cause: PinnedCause::Growth };
+        buffer.release();
+        assert_eq!((buffer.ptr.is_null(), buffer.len), (false, 4));
     }
 
     #[test]

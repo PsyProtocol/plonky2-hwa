@@ -648,6 +648,65 @@ fn fault_injection_d2h_inflight_sync_fail_child() {
 
 #[cfg(feature = "gpu-fault-injection")]
 #[test]
+fn fault_injection_d2h_inflight_panic_quarantines_the_output_set() {
+    let Some(mode) = resolve_gpu_mode_for_parent() else {
+        eprintln!("skipping GPU fault-injection test (d2h_inflight_panic): no GPU visible and PSY_REQUIRE_GPU!=1");
+        return;
+    };
+    let stdout = run_isolated_gpu_child_with_env(
+        "fault_injection_d2h_inflight_panic_child",
+        &mode,
+        &[
+            ("PLONKY2_GPU", "full"),
+            ("PLONKY2_GPU_OVERLAP_D2H", "1"),
+            ("PLONKY2_GPU_DEVICE_LEAVES", "0"),
+            ("PLONKY2_GPU_OUTPUT_BUFFERS", "1"),
+            ("PLONKY2_GPU_LEAF_LEASE", "1"),
+            ("PLONKY2_GPU_PP", "0"),
+            ("PLONKY2_GPU_FAULT", "d2h_inflight_panic"),
+            ("PLONKY2_GPU_FAULT_COUNT", "1"),
+            ("PLONKY2_GPU_FAULT_DEFER_ARM", "1"),
+        ],
+        &["PLONKY2_GPU_MERKLE", "PLONKY2_GPU_LDE", "PLONKY2_GPU_FAULT_WAIT_WAITER"],
+    );
+    assert!(stdout.contains("[FAULT_HIT] kind=d2h_inflight_panic "), "missing [FAULT_HIT] line in child stdout");
+}
+
+#[cfg(feature = "gpu-fault-injection")]
+#[test]
+fn fault_injection_d2h_inflight_panic_child() {
+    if std::env::var("PLONKY2_GPU_PIPELINE_CHILD").ok().as_deref() != Some("fault_injection_d2h_inflight_panic_child") {
+        return;
+    }
+    let (data, inputs) = build_poseidon_circuit(false, 80);
+    let witness = |base: u64| {
+        let mut pw = PartialWitness::new();
+        for (i, &t) in inputs.iter().enumerate() {
+            pw.set_target(t, F::from_canonical_u64(base + i as u64)).unwrap();
+        }
+        pw
+    };
+    assert_eq!(plonky2::gpu::stats().pool_free, 1);
+    plonky2::gpu::arm_fault_injection();
+
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| data.prove(witness(100))));
+    assert!(unwound.is_err(), "the injected panic did not reach the caller");
+
+    let state = plonky2::gpu::fault_injection_stats();
+    assert_eq!(plonky2::gpu::stats().pool_free, 0, "a set with an unconfirmed download went back to the pool");
+    assert_eq!(state.quarantined_output_sets, 1);
+    assert_eq!(state.resident_pool_free, 0, "the kept buffer of an unconfirmed commitment went back to its pool");
+    assert_eq!(plonky2::gpu::stats().leases_granted, 1, "the panicked commitment must have leased its leaf buffer");
+    assert!(plonky2::gpu::stats().leased_bytes > 0, "a leaf buffer with an unconfirmed download went back to the leaf pool");
+    assert!(state.pool_closed && state.extra_lanes_closed && state.backend_failed);
+
+    let proof = data.prove(witness(500)).expect("CPU fallback proof failed");
+    data.verify(proof).expect("CPU fallback verification failed");
+    println!("[FAULT_HIT] kind=d2h_inflight_panic quarantined_output_sets=1 cpu_verify=ok");
+}
+
+#[cfg(feature = "gpu-fault-injection")]
+#[test]
 fn fault_injection_rebuild_panic_host_path_unwinds_cleanly() {
     let Some(mode) = resolve_gpu_mode_for_parent() else {
         eprintln!("skipping GPU fault-injection test (rebuild_panic host): no GPU visible and PSY_REQUIRE_GPU!=1");
