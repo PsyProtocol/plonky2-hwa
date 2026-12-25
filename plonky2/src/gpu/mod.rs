@@ -4433,6 +4433,18 @@ mod pool_tests {
 
     #[test]
     fn a_panicking_free_log_leaves_the_buffer_empty() {
+        // A process has one global logger and other tests install their own, so this runs alone.
+        const ALONE: &str = "PLONKY2_GPU_PANIC_LOG_CHILD";
+        if std::env::var_os(ALONE).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .env(ALONE, "1")
+                .args(["--exact", "gpu::pool_tests::a_panicking_free_log_leaves_the_buffer_empty"])
+                .output()
+                .expect("spawn the test alone");
+            let stdout = String::from_utf8_lossy(&child.stdout);
+            assert!(child.status.success() && stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
         log::set_logger(&PanicOnFreeLog).expect("no other test installs a logger");
         log::set_max_level(log::LevelFilter::Info);
         let len = PINNED_LOG_BYTES / 8;
