@@ -641,7 +641,6 @@ __device__ __noinline__ void g_comparison(const Point& p, const GateDesc& g, Sin
     const u32 num_bits = g.p0, nc = g.p1;
     const u32 chunk_bits = (num_bits + nc - 1) / nc;
     const u64 chunk_base = 1ull << chunk_bits;
-    const u32 chunk_size = 1u << chunk_bits;
     u64 first = 0, second = 0;
     for (int k = (int)nc - 1; k >= 0; k--) {
         first = gadd(gmul(first, chunk_base), p.wire(4 + k));
@@ -652,6 +651,9 @@ __device__ __noinline__ void g_comparison(const Point& p, const GateDesc& g, Sin
     u64 msd = 0;
     for (u32 k = 0; k < nc; k++) {
         u64 fc = p.wire(4 + k), sc = p.wire(4 + nc + k);
+        // Match ComparisonGate::chunk_range_size even for a partial or empty high chunk.
+        const u32 remaining = num_bits - min(num_bits, k * chunk_bits);
+        const u32 chunk_size = 1u << min(chunk_bits, remaining);
         u64 fp = 1, sp = 1;
         for (u32 x = 0; x < chunk_size; x++) {
             fp = gmul(fp, gsub(fc, x));
